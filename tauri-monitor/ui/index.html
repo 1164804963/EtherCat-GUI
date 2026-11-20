@@ -18,6 +18,7 @@
       </div>
       <span id="header-wkc" hidden></span>
       <span id="header-al" hidden></span>
+      <span id="header-reconnect" class="warning" hidden></span>
     </div>
   </header>
   <main>
@@ -74,6 +75,8 @@
         <button type="button" role="tab" aria-selected="true" aria-controls="live-pdo">PDO 实时监视</button>
         <button type="button" role="tab" aria-selected="false" aria-controls="live-sdo">SDO 对象字典</button>
         <button type="button" role="tab" aria-selected="false" aria-controls="live-log">日志</button>
+        <button type="button" role="tab" aria-selected="false" aria-controls="live-foe">FoE 固件传输</button>
+        <button type="button" role="tab" aria-selected="false" aria-controls="live-sii">EEPROM / SII</button>
         <button type="button" role="tab" aria-selected="false" aria-controls="live-hand">灵巧手</button>
       </nav>
 
@@ -108,13 +111,49 @@
         <ol class="event-log" id="live-events"></ol>
       </section>
 
+      <section id="live-foe" class="panel" role="tabpanel" aria-label="FoE 固件传输" hidden>
+        <h2>FoE 固件传输</h2>
+        <p>选择 APP 固件 BIN 生成 EFW。固件上限 244 KiB。</p>
+        <div class="connection-controls control-row">
+          <label for="foe-file" class="file-button">选择 BIN…<input id="foe-file" type="file" accept=".bin"></label>
+          <span id="foe-file-name">未选择固件</span>
+          <button type="button" id="foe-pack" disabled>生成 EFW</button>
+        </div>
+        <div class="connection-controls control-row">
+          <label for="foe-efw-file" class="file-button">选择 EFW…<input id="foe-efw-file" type="file" accept=".efw"></label>
+          <span id="foe-efw-name">未选择 EFW</span>
+          <button type="button" id="foe-send" disabled>发送 EFW</button>
+        </div>
+        <p id="foe-availability" class="control-row">连接从站后可进行传输。</p>
+        <div id="foe-progress" class="foe-progress control-row" hidden>
+          <progress id="foe-progress-bar" max="100" value="0" aria-label="FoE 传输进度"></progress>
+          <span id="foe-progress-label"></span>
+        </div>
+        <p id="foe-status" class="control-row" role="status"></p>
+      </section>
+
+      <section id="live-sii" class="panel" role="tabpanel" aria-label="EEPROM / SII" hidden>
+        <h2>EEPROM / SII</h2>
+        <p>支持已扫到的 2048 字节从站。可先选文件，保存 EEPROM 备份后生成预览。</p>
+        <div class="connection-controls control-row">
+          <button type="button" id="sii-backup" disabled>读取并备份</button>
+          <label for="sii-input" class="file-button">选择 ESI / SII…<input id="sii-input" type="file" accept=".xml,.bin,.eep"></label>
+          <span id="sii-file-name">未选择文件</span>
+          <button type="button" id="sii-write" disabled>刷写并校验</button>
+        </div>
+        <p id="sii-requirement" class="control-row">请先连接从站，再切到 INIT。</p>
+        <p id="sii-preview" class="control-row"></p>
+        <div id="sii-progress" class="foe-progress control-row" hidden><progress id="sii-bar" max="100" value="0" aria-label="EEPROM 刷写进度"></progress><span id="sii-count"></span></div>
+        <p id="sii-status" class="control-row" role="status"></p>
+      </section>
+
       <section id="live-hand" class="panel" role="tabpanel" aria-label="灵巧手" hidden>
-        <div class="panel-header"><div><h2>六轴灵巧手</h2><p id="hand-match">正在等待在线映射。</p></div>
-          <button type="button" id="hand-all">提交六轴</button></div>
+        <div class="panel-header"><div><h2 id="hand-title">灵巧手</h2><p id="hand-match">正在等待在线映射。</p></div>
+          <button type="button" id="hand-all">提交数据</button></div>
         <div class="data-scroll"><table><thead><tr><th>轴</th><th>目标角度</th><th>目标力矩</th><th>目标速度</th><th>已下发</th><th>角度反馈</th><th>力矩反馈</th><th>操作</th></tr></thead><tbody id="hand-axes"></tbody></table></div>
         <div class="feedback live-sensors">
-          <article class="sensor"><h3>温度采样 · 64 点</h3><canvas id="hand-temperature" role="img" aria-label="在线温度热图"></canvas></article>
-          <article class="sensor"><div class="panel-header"><h3>触觉采样 · 48 点</h3><select id="hand-group" aria-label="触觉分组"><option value="0">触觉 1</option><option value="1">触觉 2</option><option value="2">触觉 3</option><option value="3">触觉 4</option><option value="4">触觉 5</option></select></div><canvas id="hand-touch" role="img" aria-label="在线触觉热图"></canvas></article>
+          <article class="sensor"><div class="panel-header"><h3 id="hand-temperature-title">温度采样</h3></div><canvas id="hand-temperature" role="img" aria-label="在线温度热图"></canvas></article>
+          <article class="sensor"><div class="panel-header"><h3 id="hand-touch-title">触觉采样</h3><select id="hand-group" aria-label="触觉分组" hidden></select></div><canvas id="hand-touch" role="img" aria-label="在线触觉热图"></canvas></article>
         </div>
         <div class="panel-header control-row"><h3>设备信息与配置</h3><button type="button" id="hand-read">读取全部</button></div>
         <div id="hand-sdo-dictionary"></div>

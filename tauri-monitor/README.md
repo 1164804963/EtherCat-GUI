@@ -1,5 +1,23 @@
 # EtherCAT 测试台 · Tauri 桌面版
 
+## 安装到另一台电脑
+
+将 `EtherCAT-Bench-<版本>-x64-Dependency-Setup.exe` 发给使用 Windows 10 或 11 x64 的同事。双击后按中文向导操作。全新安装的默认目录是 `%LOCALAPPDATA%\EtherCATBench`，安装完成后可从开始菜单打开 **EtherCAT 测试台**。程序和配套桥接 DLL 会一起安装。
+
+- 缺少 WebView2 时，安装向导使用随包附带的微软离线安装器。已有 WebView2 会跳过。
+- 缺少 Npcap 时，安装向导联网从官网下载安装器，核对文件哈希后启动官方驱动向导。按向导确认安装后，上位机自动继续安装。自动安装失败时可打开官网手动安装并重试。已有 Npcap 会跳过。[Npcap 安装说明](https://npcap.com/guide/npcap-users-guide.html)
+- 连接真机时，请在软件内导入产品的 ESI XML，再手动选择测试网口。
+
+## 构建安装包
+
+准备 Visual Studio x64 Developer PowerShell、Rust MSVC 工具链、Tauri CLI 2.12.5，以及由仓库根目录 `Setup-Dependencies.ps1` 准备的原生构建依赖。从仓库根目录运行下面的命令。
+
+```powershell
+.\tauri-monitor\Build-Installer.ps1
+```
+
+若使用 Node 版 Tauri CLI，可通过 `-TauriCliScript` 指定 `@tauri-apps/cli` 的 `tauri.js`。生成的安装包和可单独双击运行的 `Install-Npcap.cmd` 在 `dist/TauriInstaller`。首次构建需要联网下载打包工具和 WebView2 离线安装器。
+
 ## Tauri 桌面运行
 
 Windows 上需要 Rust 的 MSVC 工具链、Visual Studio C++ Build Tools 和 WebView2 Runtime。前端使用静态资源，桌面构建无需 npm。安装环境参考 [Tauri 官方文档](https://v2.tauri.app/start/prerequisites/)。
@@ -20,6 +38,20 @@ cargo build --release --locked --target x86_64-pc-windows-msvc --features custom
 5. **日志** 可采集逐周期计时、AL 状态码和进程 CPU。勾选长跑后自动记录约 10 分钟，使用 **保存 PDO 计时…** 导出 CSV。断开会尝试清零和完成桥接库 INIT 收尾。
 
 首版本机测试采用单从站拓扑和从站在线 PDO 映射。灵巧手六轴控件使用现有地址布局，其他型号可先用通用 PDO 和 SDO 页联调。
+
+确认失联后，程序会通过原网卡自动重新扫描。核对厂商 ID、产品代码和修订号后恢复到 PRE-OP。PDO 输出保持锁定，需重新应用所需的 DC 设置，再手动进入 SAFE-OP 或 OP。点击 **断开** 会取消自动重连。
+
+## FoE 固件传输
+
+打开 **FoE 固件传输**，选中链接到目标 APP 分区的固件 BIN，点击 **生成 EFW** 并选保存位置。生成后的文件会自动选中，也可以通过 **选择 EFW** 打开已有的包。
+
+程序生成 8 字节小端 EFW 头（原始长度和 CRC16/MODBUS）并追加 BIN 数据。原始 BIN 上限 244 KiB。连接支持 FoE 的从站，导入匹配的 ESI 并进入正常 PRE-OP，然后点击 **发送 EFW**，核对目标身份后确认。进度条显示从站已应答的 EFW 字节数，末包应答后显示 100%。按设备流程重启后再核对实际运行的固件版本。
+
+## EEPROM / SII
+
+扫描 2048 字节 EEPROM 的单个从站，切换到正常 INIT。在 **EEPROM / SII** 选择文件并读取、保存备份，两步可以按任意顺序完成。ESI XML 模式从备份生成镜像，更新 `ConfigData`、CRC8 及存在的 `BootStrap`，保留现有 SII 类别。要更改完整的 SII 类别，请导入同厂商、同产品的 2048 字节二进制镜像。两种方式均保留原序列号。
+
+确认预览中显示的差异后，可刷写并校验。程序写入有差异的 16 位字，并逐字节回读校验。操作后重新上电，再扫描从站。此流程需要从站能够正常扫到且具有有效 SII 头。
 
 若解锁后自动返回锁定，顶部会保留上次自动锁定原因，日志会记录触发周期。查看该事件可区分 PDO WKC、AL 查询超时和离开 OP，即使状态已恢复也能找到当时原因。
 

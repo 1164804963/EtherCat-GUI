@@ -20,6 +20,16 @@ type Cycle = unsafe extern "C" fn(*const u8, i32, *mut u8, i32) -> i32;
 type TimedCycle = unsafe extern "C" fn(*const u8, i32, *mut u8, i32, *mut i64, *mut i64) -> i32;
 type Sdo = unsafe extern "C" fn(i32, u16, u8, *mut u8, *mut i32, *mut u32) -> i32;
 type Dc = unsafe extern "C" fn(u32, u32, i32) -> i32;
+type FoeProgress = extern "C" fn(u32, *mut c_void);
+type FoeWrite = unsafe extern "C" fn(*const u8, i32, FoeProgress, *mut c_void) -> i32;
+type SiiRead = unsafe extern "C" fn(*mut u8, i32) -> i32;
+type SiiWrite = unsafe extern "C" fn(*const u8, *const u8, i32, FoeProgress, *mut c_void) -> i32;
+
+extern "C" fn report_progress(count: u32, context: *mut c_void) {
+    // Both native functions invoke the callback only during their synchronous calls.
+    let callback = unsafe { &mut *context.cast::<&mut dyn FnMut(u32)>() };
+    callback(count);
+}
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -71,6 +81,7 @@ pub struct Soem {
     open: Open,
     info: Info,
     status: ReadStatus,
+    quick_status: Option<ReadStatus>,
     close: Close,
     set_state: SetState,
     map: Map,
@@ -79,6 +90,9 @@ pub struct Soem {
     frequency: i64,
     sdo: Sdo,
     dc: Dc,
+    foe_write: Option<FoeWrite>,
+    sii_read: Option<SiiRead>,
+    sii_write: Option<SiiWrite>,
     _bridge: Library,
     _npcap: Library,
 }
@@ -108,6 +122,7 @@ impl Soem {
                 open: std::mem::transmute(bridge.symbol(c"tb_open")?),
                 info: std::mem::transmute(bridge.symbol(c"tb_info")?),
                 status: std::mem::transmute(bridge.symbol(c"tb_status")?),
+                quick_status: bridge.symbol(c"tb_status_quick").ok().map(|p| std::mem::transmute::<*mut c_void, ReadStatus>(p)),
                 close: std::mem::transmute(bridge.symbol(c"tb_close")?),
                 set_state: std::mem::transmute(bridge.symbol(c"tb_set_state")?),
                 map: std::mem::transmute(bridge.symbol(c"tb_map")?),
@@ -116,6 +131,9 @@ impl Soem {
                 frequency,
                 sdo: std::mem::transmute(bridge.symbol(c"tb_sdo")?),
                 dc: std::mem::transmute(bridge.symbol(c"tb_dc")?),
+                foe_write: bridge.symbol(c"tb_foe_write_progress").ok().map(|p| std::mem::transmute::<*mut c_void, FoeWrite>(p)),
+                sii_read: bridge.symbol(c"tb_sii_read").ok().map(|p| std::mem::transmute::<*mut c_void, SiiRead>(p)),
+                sii_write: bridge.symbol(c"tb_sii_write").ok().map(|p| std::mem::transmute::<*mut c_void, SiiWrite>(p)),
                 _bridge: bridge,
                 _npcap: npcap,
             })
@@ -126,6 +144,14 @@ impl Soem {
 fn text(buffer: &[u8]) -> String {
     let length = buffer.iter().position(|&byte| byte == 0).unwrap_or(buffer.len());
     String::from_utf8_lossy(&buffer[..length]).into_owned()
+}
+
+fn read_al(read: ReadStatus) -> Result<Status,String> {
+    let mut status = Status { state: 0, al: 0 };
+    if unsafe { read(&mut status.state, &mut status.al) } != 1 {
+        return Err("未收到 AL 状态回复。".into());
+    }
+    Ok(status)
 }
 
 impl Bridge for Soem {
@@ -177,12 +203,10 @@ impl Bridge for Soem {
     }
 
     fn status(&mut self) -> Result<Status, String> {
-        let mut status = Status { state: 0, al: 0 };
-        if unsafe { (self.status)(&mut status.state, &mut status.al) } != 1 {
-            return Err("未收到 AL 状态回复。".into());
-        }
-        Ok(status)
+        read_al(self.status)
     }
+
+    fn quick_status(&mut self) -> Option<Result<Status,String>> { self.quick_status.map(read_al) }
 
     fn close(&mut self) {
         unsafe { (self.close)() };
@@ -229,5 +253,46 @@ impl Bridge for Soem {
     fn configure_dc(&mut self, assign: u32, ns: u32, shift: i32) -> Result<(), String> {
         if unsafe { (self.dc)(assign, ns, shift) } == 1 { Ok(()) }
         else { Err("DC 下发或寄存器回读失败。".into()) }
+    }
+
+    fn write_foe(&mut self, package: &[u8], mut progress: &mut dyn FnMut(u32)) -> Result<(), String> {
+        let send = self.foe_write.ok_or("当前桥接 DLL 缺少 FoE 进度接口，请使用新版安装包。")?;
+        let context = (&mut progress as *mut &mut dyn FnMut(u32)).cast();
+        let result = unsafe { send(package.as_ptr(), package.len() as i32, report_progress, context) };
+        let message = match result {
+            1 => return Ok(()),
+            0 => "从站 FoE 邮箱无响应。",
+            -3 => "收到意外类型的 FoE 邮箱报文。",
+            -5 => "从站返回 FoE 错误，拒绝本次传输。",
+            -7 => "从站确认的 FoE 包序号有误。",
+            -10 => "从站拒绝 FoE 文件名。",
+            -100 => "固件包长度无效，或从站连接已失效。",
+            -101 => "从站未处于正常 PRE-OP。",
+            -102 => "该从站的邮箱未声明 FoE 支持。",
+            -103 => "从站的 FoE 邮箱尺寸无法传输该格式。",
+            -104 => "未收到从站对 FoE 最终包的确认。",
+            -105 => "无法启动 FoE 超时保护。",
+            -106 => "FoE 传输总等待已超时。",
+            _ => return Err(format!("FoE 传输失败（SOEM 返回 {result}）。")),
+        };
+        Err(message.into())
+    }
+
+    fn read_sii(&mut self) -> Result<Vec<u8>, String> {
+        let read = self.sii_read.ok_or("当前桥接 DLL 缺少 SII 接口，请使用新版安装包。")?;
+        let mut image = vec![0; crate::sii::SIZE];
+        if unsafe { read(image.as_mut_ptr(), image.len() as i32) } != 1 {
+            return Err("读取 EEPROM 失败，请核对 INIT 状态及网线。".into());
+        }
+        Ok(image)
+    }
+
+    fn write_sii(&mut self, before: &[u8], after: &[u8], mut progress: &mut dyn FnMut(u32)) -> Result<(), String> {
+        let write = self.sii_write.ok_or("当前桥接 DLL 缺少 SII 接口，请使用新版安装包。")?;
+        let context = (&mut progress as *mut &mut dyn FnMut(u32)).cast();
+        if unsafe { write(before.as_ptr(),after.as_ptr(),after.len() as i32,report_progress,context) } != 1 {
+            return Err("EEPROM 写入中止，可能已写入部分数据。请保留备份并检查从站。".into());
+        }
+        Ok(())
     }
 }

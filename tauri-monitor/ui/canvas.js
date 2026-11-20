@@ -17,11 +17,12 @@ function contextFor(canvas) {
 const heatPalette = ["#263b56", "#2a5571", "#28677b", "#237b81", "#1d8c80", "#239f83", "#3ab185", "#66c28b"];
 
 function drawHeat(canvas, values, scale) {
+  if (!values.length) return;
   const surface = contextFor(canvas);
   if (!surface) return;
   const { ctx, width, height } = surface;
-  const columns = 8, gap = 4;
-  const rows = values.length / columns;
+  const columns = Math.min(8, values.length), gap = 4;
+  const rows = Math.ceil(values.length / columns);
   const w = (width - (columns - 1) * gap) / columns;
   const h = (height - (rows - 1) * gap) / rows;
   if (w <= 0 || h <= 0) return;

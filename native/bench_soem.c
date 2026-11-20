@@ -11,6 +11,7 @@
 #include <soem/ec_config.h>
 #include <soem/ec_coe.h>
 #include <soem/ec_dc.h>
+#include <soem/ec_foe.h>
 
 #define TB_OPEN_DEADLINE_MS 3000
 #define TB_CANCEL_RETRY_MS 100
@@ -26,6 +27,9 @@
 #define TB_EXPORT __declspec(dllexport)
 #define TB_IO_MAP_SIZE 262144u
 #define TB_SDO_MAX 4096
+#define TB_FOE_MAX (244 * 1024 + 8)
+#define TB_FOE_REPLY_TIMEOUT_US 10000000
+#define TB_FOE_DEADLINE_MS 180000
 
 static ecx_contextt g_ctx;
 static uint8_t g_iomap[TB_IO_MAP_SIZE];
@@ -344,7 +348,7 @@ TB_EXPORT int tb_info(uint32_t *vendor, uint32_t *product, uint32_t *rev, int *h
     return 1;
 }
 
-TB_EXPORT int tb_status(int *state, int *al)
+static int tb_status_impl(int *state, int *al, int timeout_us)
 {
     uint8_t buf[6];
     uint16_t adr;
@@ -361,7 +365,7 @@ TB_EXPORT int tb_status(int *state, int *al)
 
     memset(buf, 0, sizeof(buf));
     wkc = ecx_FPRD(&g_ctx.port, adr, ECT_REG_ALSTAT,
-                   (uint16_t)sizeof(buf), buf, EC_TIMEOUTRET);
+                   (uint16_t)sizeof(buf), buf, timeout_us);
     if (wkc <= 0)
         return 0;
 
@@ -377,6 +381,16 @@ TB_EXPORT int tb_status(int *state, int *al)
         *al = code;
 
     return 1;
+}
+
+TB_EXPORT int tb_status(int *state, int *al)
+{
+    return tb_status_impl(state, al, EC_TIMEOUTRET);
+}
+
+TB_EXPORT int tb_status_quick(int *state, int *al)
+{
+    return tb_status_impl(state, al, 350);
 }
 
 TB_EXPORT int tb_set_state(int state)
@@ -591,6 +605,157 @@ TB_EXPORT int tb_sdo(int write, uint16_t index, uint8_t sub,
     *size = sz;
     tb_drain_errors(index, sub, abort);
     return ret > 0 ? 1 : 0;
+}
+
+/* Accessed only by the thread that owns g_ctx. SOEM reports accepted ACKs here. */
+typedef void (*tb_foe_progress_fn)(uint32_t acknowledged, void *context);
+static int tb_foe_last_ack;
+static int tb_foe_size;
+static tb_foe_progress_fn tb_foe_progress;
+static void *tb_foe_progress_context;
+
+static int tb_foe_ack(uint16 slave, int packet, int remaining)
+{
+    if (slave == 1 && remaining >= 0 && remaining <= tb_foe_size)
+    {
+        if (remaining == 0)
+            tb_foe_last_ack = packet;
+        if (tb_foe_progress != NULL)
+            tb_foe_progress((uint32_t)(tb_foe_size - remaining), tb_foe_progress_context);
+    }
+    return 0;
+}
+
+TB_EXPORT int tb_foe_write_progress(const uint8_t *data, int size, tb_foe_progress_fn progress, void *context)
+{
+    ec_slavet *slave;
+    struct tb_open_deadline guard = { NULL, 0 };
+    HANDLE timer = NULL;
+    int chunk;
+    int result;
+    int (*saved_hook)(uint16, int, int);
+    char remote_name[] = "firmware.efw";
+
+    if (!g_open || g_ctx.slavecount != 1 || data == NULL || size < 16 || size > TB_FOE_MAX)
+        return -100;
+    slave = &g_ctx.slavelist[1];
+    if (slave->state != EC_STATE_PRE_OP || slave->ALstatuscode != 0)
+        return -101;
+    if (!(slave->mbx_proto & ECT_MBXPROT_FOE))
+        return -102;
+    chunk = (int)slave->mbx_l - 12; /* SOEM FoE data capacity. */
+    if (chunk < (int)sizeof(remote_name) - 1 || slave->mbx_l > EC_MAXMBX ||
+        slave->mbx_rl < 12 || slave->mbx_rl > EC_MAXMBX)
+        return -103;
+
+    guard.owner = OpenThread(THREAD_TERMINATE, FALSE, GetCurrentThreadId());
+    if (guard.owner == NULL ||
+        !CreateTimerQueueTimer(&timer, NULL, tb_cancel_stalled_io, &guard,
+                               TB_FOE_DEADLINE_MS, TB_CANCEL_RETRY_MS, WT_EXECUTEDEFAULT))
+    {
+        if (guard.owner != NULL)
+            CloseHandle(guard.owner);
+        return -105;
+    }
+
+    saved_hook = g_ctx.FOEhook;
+    tb_foe_last_ack = -1;
+    tb_foe_size = size;
+    tb_foe_progress = progress;
+    tb_foe_progress_context = context;
+    g_ctx.FOEhook = tb_foe_ack;
+    result = ecx_FOEwrite(&g_ctx, 1, remote_name, 0, size, (void *)data, TB_FOE_REPLY_TIMEOUT_US);
+    g_ctx.FOEhook = saved_hook;
+    tb_foe_progress = NULL;
+    tb_foe_progress_context = NULL;
+    DeleteTimerQueueTimer(NULL, timer, INVALID_HANDLE_VALUE);
+    CloseHandle(guard.owner);
+
+    /* An exact multiple of chunk needs an extra, empty EOF packet. */
+    if (result > 0 && tb_foe_last_ack == size / chunk + 1)
+        return 1;
+    if (tb_deadline_expired(&guard))
+        return -106;
+    return result > 0 ? -104 : result;
+}
+
+TB_EXPORT int tb_foe_write(const uint8_t *data, int size)
+{
+    return tb_foe_write_progress(data, size, NULL, NULL);
+}
+
+#define TB_SII_SIZE 2048
+
+static int tb_eeprom_ready(uint16 station, uint16 *status)
+{
+    ULONGLONG expires = GetTickCount64() + 100;
+    do {
+        if (ecx_FPRD(&g_ctx.port, station, ECT_REG_EEPSTAT, sizeof(*status), status, EC_TIMEOUTRET) != 1)
+            return 0;
+        *status = etohs(*status);
+        if (!(*status & EC_ESTAT_BUSY)) return 1;
+        Sleep(1);
+    } while (GetTickCount64() < expires);
+    return 0;
+}
+
+static int tb_eeprom_command(uint16 station, uint16 address, uint16 command, uint16 value, uint8_t *bytes)
+{
+    uint16 status, nop = htoes(EC_ECMD_NOP);
+    uint8_t request[6] = { (uint8_t)command, (uint8_t)(command >> 8),
+                           (uint8_t)address, (uint8_t)(address >> 8), 0, 0 };
+    if (!tb_eeprom_ready(station, &status)) return 0;
+    if ((status & EC_ESTAT_EMASK) &&
+        ecx_FPWR(&g_ctx.port, station, ECT_REG_EEPCTL, sizeof(nop), &nop, EC_TIMEOUTRET) != 1) return 0;
+    if (command == EC_ECMD_WRITE &&
+        ecx_FPWR(&g_ctx.port, station, ECT_REG_EEPDAT, sizeof(value), &value, EC_TIMEOUTRET) != 1) return 0;
+    if (ecx_FPWR(&g_ctx.port, station, ECT_REG_EEPCTL, sizeof(request), request, EC_TIMEOUTRET) != 1 ||
+        !tb_eeprom_ready(station, &status) || (status & EC_ESTAT_EMASK)) return 0;
+    return bytes == NULL || ecx_FPRD(&g_ctx.port, station, ECT_REG_EEPDAT, 4, bytes, EC_TIMEOUTRET) == 1;
+}
+
+static int tb_sii_init(void)
+{
+    int state, al;
+    return g_open && g_ctx.slavecount == 1 && tb_status(&state,&al) && state == EC_STATE_INIT && al == 0;
+}
+
+TB_EXPORT int tb_sii_read(uint8_t *data, int size)
+{
+    int index, ok = 1, restore;
+    uint16 station;
+    if (data == NULL || size != TB_SII_SIZE || !tb_sii_init()) return 0;
+    station = g_ctx.slavelist[1].configadr;
+    restore = g_ctx.slavelist[1].eep_pdi;
+    if (ecx_eeprom2master(&g_ctx, 1) <= 0) ok = 0;
+    for (index = 0; ok && index < size; index += 4)
+        ok = tb_eeprom_command(station, (uint16)(index / 2), EC_ECMD_READ, 0, data + index);
+    if (restore && ecx_eeprom2pdi(&g_ctx, 1) <= 0) ok = 0;
+    return ok;
+}
+
+TB_EXPORT int tb_sii_write(const uint8_t *before, const uint8_t *after, int size,
+                           tb_foe_progress_fn progress, void *context)
+{
+    int step, ok = 1, restore;
+    uint32_t completed = 0;
+    uint16 station;
+    if (before == NULL || after == NULL || size != TB_SII_SIZE || !tb_sii_init()) return 0;
+    station = g_ctx.slavelist[1].configadr;
+    restore = g_ctx.slavelist[1].eep_pdi;
+    if (ecx_eeprom2master(&g_ctx, 1) <= 0) ok = 0;
+    /* Keep the startup checksum word until the other changed words are written. */
+    for (step = 0; ok && step < size; step += 2) {
+        int index = step == size - 2 ? 14 : step >= 14 ? step + 2 : step;
+        if (memcmp(before + index, after + index, 2) != 0) {
+            uint16 value;
+            memcpy(&value, after + index, 2);
+            ok = tb_eeprom_command(station, (uint16)(index / 2), EC_ECMD_WRITE, value, NULL);
+            if (ok && progress != NULL) progress(++completed, context);
+        }
+    }
+    if (restore && ecx_eeprom2pdi(&g_ctx, 1) <= 0) ok = 0;
+    return ok;
 }
 
 TB_EXPORT int tb_dc(uint32_t assign, uint32_t cycle_ns, int32_t shift_ns)

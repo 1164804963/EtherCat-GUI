@@ -2,6 +2,8 @@
 
 mod bus;
 mod esi;
+mod foe;
+mod sii;
 mod live;
 mod timing;
 #[cfg(windows)]
@@ -18,12 +20,19 @@ fn with_bus<R: tauri::Runtime>(builder: tauri::Builder<R>, bus: bus::Bus) -> tau
             bus::telemetry,
             bus::control,
             bus::import_esi,
+            foe::pack_foe,
+            bus::send_foe,
+            bus::read_sii,
+            bus::write_sii,
+            sii::sii_preview,
+            sii::save_sii_backup,
             bus::save_trace
         ])
 }
 
 fn main() {
     use std::sync::{Arc, atomic::{AtomicU8, Ordering}};
+    use tauri::Manager;
     let closing = Arc::new(AtomicU8::new(0));
     with_bus(tauri::Builder::default(), bus::Bus::start().expect("failed to start communication worker"))
         .build(tauri::generate_context!())
@@ -32,6 +41,7 @@ fn main() {
             let tauri::RunEvent::ExitRequested { api, .. } = event else { return; };
             if closing.load(Ordering::Acquire) == 2 { return; }
             api.prevent_exit();
+            if !handle.state::<bus::Bus>().begin_shutdown() { return; }
             if closing.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
                 let handle = handle.clone();
                 let closing = closing.clone();

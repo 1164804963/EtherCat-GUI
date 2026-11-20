@@ -1,0 +1,18 @@
+{
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "resources": {
+      "../../dist/TauriInstallerBuild/EtherCatBench.Soem.dll": "EtherCatBench.Soem.dll"
+    },
+    "windows": {
+      "webviewInstallMode": { "type": "offlineInstaller" },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["SimpChinese"],
+        "installerHooks": "windows/hooks.nsh",
+        "template": "../../dist/TauriInstallerBuild/installer.nsi"
+      }
+    }
+  }
+}

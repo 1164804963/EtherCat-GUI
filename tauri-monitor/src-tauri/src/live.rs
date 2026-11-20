@@ -2,16 +2,22 @@ use crate::{bus::{load_bridge, Action, Bridge, Connection, OutputLock, Reply, Sl
 use std::{collections::{HashSet, VecDeque}, sync::Arc, time::{Duration, Instant}};
 
 const WKC_FAULT_LIMIT: u8 = 3;
+const RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
+const AL_SHORT_QUERY_MARGIN: Duration = Duration::from_micros(550);
+const AL_MAX_DEFER: Duration = Duration::from_millis(8);
 
 pub struct Session {
     bridge: Option<Box<dyn Bridge>>,
     pub open: bool,
+    adapter: Option<String>,
     slave: Option<Slave>,
     status: Status,
     last_al: Option<Instant>,
     last_pdo: Option<Instant>,
     misses: u32,
     lost: bool,
+    reconnect_at: Option<Instant>,
+    recoveries: u64,
     devices: Vec<Device>,
     selected: Option<usize>,
     mapping: Option<Mapping>,
@@ -24,6 +30,7 @@ pub struct Session {
     pub early: bool,
     pub deadline: Option<Instant>,
     next_status: Instant,
+    confirm_status: bool,
     last_cycle: Option<Instant>,
     cycles: u64,
     skipped: u64,
@@ -52,11 +59,13 @@ struct Mapping {
 
 impl Session {
     pub fn new(bridge: Option<Box<dyn Bridge>>) -> Self {
-        Self { bridge, open: false, slave: None, status: Status { state: 0, al: 0 },
+        Self { bridge, open: false, adapter: None, slave: None, status: Status { state: 0, al: 0 },
             last_al: None, last_pdo: None, misses: 0, lost: false, devices: Vec::new(), selected: None,
+            reconnect_at: None, recoveries: 0,
             mapping: None, verified: false, armed: false, lock_sequence: 0, last_auto_lock: None,
             dc_ns: None, period: Duration::from_millis(10),
             early: true, deadline: None, next_status: Instant::now(), last_cycle: None, cycles: 0,
+            confirm_status: false,
             skipped: 0, bad_wkc: 0, wkc_faults: 0, wkc: 0, interval: 0., max_interval: 0., plot: VecDeque::with_capacity(2000),
             trace: None, saved_trace: None, trace_al: 0., note: String::new() }
     }
@@ -67,7 +76,7 @@ impl Session {
     }
 
     pub fn scan(&mut self, adapter: &str, period: u32, early: bool) -> Result<Connection> {
-        if self.open { return Err("请先断开当前从站。".into()); }
+        if self.adapter.is_some() { return Err("请先断开当前从站。".into()); }
         if !(1..=2000).contains(&period) { return Err("主站周期须为 1–2000 ms。".into()); }
         let bridge = self.bridge()?;
         if !bridge.adapters()?.iter().any(|port| port.id == adapter) {
@@ -80,6 +89,7 @@ impl Session {
         let result = (|| {
             let slave = self.bridge()?.identity()?;
             let status = self.fresh()?;
+            self.adapter = Some(adapter.to_owned());
             self.slave = Some(slave.clone());
             self.last_auto_lock = None;
             self.select_identity();
@@ -91,12 +101,21 @@ impl Session {
     }
 
     pub fn fresh(&mut self) -> Result<Status> {
-        if !self.open || self.lost { return Err("从站未连接或失联，请断开后重连。".into()); }
+        if !self.open || self.lost { return Err("当前没有可用的从站连接。".into()); }
         let started = Instant::now();
         let result = self.bridge()?.status();
         let now = Instant::now();
+        self.record_status_time(started,now);
+        self.accept_status(result,now)
+    }
+
+    fn record_status_time(&mut self, started: Instant, now: Instant) {
         if self.trace.as_ref().is_some_and(|trace| trace.stopped.is_none()) { self.trace_al += timing::us(now - started); }
+    }
+
+    fn accept_status(&mut self, result: Result<Status>, now: Instant) -> Result<Status> {
         self.next_status = now + Duration::from_millis(100);
+        self.confirm_status = false;
         match result {
             Ok(status) => {
                 if self.status != status || self.misses != 0 {
@@ -115,10 +134,89 @@ impl Session {
                 self.lock_on_fault(|| format!("AL 状态查询失败（{error}）"));
                 let old = |sample: Option<Instant>| sample.is_none_or(|t| now - t >= Duration::from_millis(500));
                 self.lost = self.misses >= 5 && old(self.last_al) && old(self.last_pdo);
-                self.note = if self.lost { "AL 和 PDO 均已失联，请断开后重连。".into() } else { error.clone() };
+                if self.lost && self.adapter.is_some() {
+                    self.reconnect_at = Some(now + RECONNECT_INTERVAL);
+                    self.note = "从站无响应，正在等待自动重连。".into();
+                } else {
+                    self.note = error.clone();
+                }
                 Err(error)
             }
         }
+    }
+
+    fn poll_background_status(&mut self, now: Instant) {
+        if !self.open || now < self.next_status { return; }
+        if let Some(deadline) = self.deadline.filter(|_| self.period.as_millis() == 1) {
+            let max_defer = if self.confirm_status { self.period } else { AL_MAX_DEFER };
+            if now < self.next_status + max_defer {
+                if deadline.saturating_duration_since(now) < AL_SHORT_QUERY_MARGIN { return; }
+                if !self.confirm_status {
+                    let started = Instant::now();
+                    if let Some(result) = self.bridge.as_mut().and_then(|bridge| bridge.quick_status()) {
+                        let finished = Instant::now();
+                        self.record_status_time(started,finished);
+                        if result.is_ok() {
+                            let _ = self.accept_status(result,finished);
+                        } else {
+                            // Confirm a short timeout with the normal read after the next PDO.
+                            self.confirm_status = true;
+                            self.next_status = deadline;
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        let _ = self.fresh();
+    }
+
+    fn close_port(&mut self) {
+        if self.open {
+            if let Some(bridge) = &mut self.bridge { bridge.close(); }
+            self.open = false;
+        }
+    }
+
+    fn reconnect(&mut self) {
+        self.reconnect_at = None;
+        let (Some(adapter), Some(previous)) = (self.adapter.clone(), self.slave.as_ref()) else { return; };
+        let expected = previous.identity();
+        self.close_port();
+        self.mapping = None;
+        self.verified = false;
+        self.dc_ns = None;
+        self.wkc = 0;
+        self.last_pdo = None;
+        let reopened = (|| {
+            self.bridge()?.open(&adapter)?;
+            self.open = true;
+            let slave = self.bridge()?.identity()?;
+            if slave.identity() != expected { return Ok::<_, String>(None); }
+            self.lost = false;
+            self.misses = 0;
+            self.last_al = None;
+            self.request_state(2)?;
+            if self.status.al != 0 { return Err(format!("PRE-OP 报告 AL 0x{:04X}。", self.status.al)); }
+            Ok(Some(slave))
+        })();
+        self.note = match reopened {
+            Ok(Some(slave)) => {
+                self.slave = Some(slave);
+                self.select_identity();
+                self.reset_timing();
+                self.recoveries += 1;
+                self.note = "已自动重连到 PRE-OP，PDO 输出锁定。".into();
+                return;
+            }
+            Ok(None) => "自动重连发现不同的从站，请断开后重新扫描。".into(),
+            Err(error) => {
+                self.reconnect_at = Some(Instant::now() + RECONNECT_INTERVAL);
+                format!("自动重连未成功，将继续重试。{error}")
+            }
+        };
+        self.close_port();
+        self.lost = true;
     }
 
     pub fn lock(&mut self) {
@@ -137,11 +235,10 @@ impl Session {
     pub fn disconnect(&mut self) {
         if let Some(trace) = &mut self.trace { trace.stop(Instant::now()); }
         self.lock();
-        if self.open {
-            if self.status.state == 8 && self.can_exchange() { self.exchange(None, None); }
-            if let Some(bridge) = &mut self.bridge { bridge.close(); }
-        }
-        self.open = false;
+        if self.status.state == 8 && self.can_exchange() { self.exchange(None, None); }
+        self.close_port();
+        self.adapter = None;
+        self.reconnect_at = None;
         self.slave = None;
         self.mapping = None;
         self.verified = false;
@@ -151,6 +248,7 @@ impl Session {
         self.last_pdo = None;
         self.misses = 0;
         self.lost = false;
+        self.confirm_status = false;
         self.wkc = 0;
         self.bad_wkc = 0;
         self.cycles = 0;
@@ -283,6 +381,47 @@ impl Session {
         Ok(())
     }
 
+    pub fn read_sii(&mut self) -> Result<Vec<u8>> {
+        let status = self.fresh()?;
+        if status.state != 1 || status.al != 0 || self.armed {
+            return Err("EEPROM 操作要求从站处于正常 INIT 且 PDO 输出锁定。".into());
+        }
+        let image = self.bridge()?.read_sii()?;
+        let identity = crate::sii::validate(&image)?;
+        if self.slave.as_ref().map(Slave::identity) != Some(identity) {
+            return Err("读到的 EEPROM 身份与本次扫站记录不一致，请重新扫站。".into());
+        }
+        Ok(image)
+    }
+
+    pub fn write_sii(&mut self, before: &[u8], image: Vec<u8>, progress: &mut dyn FnMut(u32)) -> Result<()> {
+        let checked = crate::sii::preview_image(before,image,String::new())?;
+        if self.read_sii()? != before { return Err("EEPROM 已变化，请重新读取和备份。".into()); }
+        let result = (|| {
+            self.bridge()?.write_sii(before,&checked.image,progress)?;
+            let readback = self.bridge()?.read_sii().map_err(|error| format!("已执行写入，回读失败。{error}"))?;
+            if readback.len() != checked.image.len() { return Err("EEPROM 回读长度不一致。".into()); }
+            if let Some(index) = checked.image.iter().zip(readback).position(|(&expected, actual)| expected != actual) {
+                return Err(format!("EEPROM 回读不一致，首个差异在字节 0x{index:04X}。请保留备份。"));
+            }
+            Ok(())
+        })();
+        self.disconnect();
+        result
+    }
+
+    pub fn write_foe(&mut self, package: &[u8], progress: &mut dyn FnMut(u32)) -> Result<()> {
+        let status = self.fresh()?;
+        if status.state != 2 || status.al != 0 || self.armed {
+            return Err("FoE 写入要求从站处于正常 PRE-OP 且 PDO 输出锁定。".into());
+        }
+        let current = self.bridge()?.identity()?;
+        if !self.identity_matches() || self.slave.as_ref().map(Slave::identity) != Some(current.identity()) {
+            return Err("FoE 写入要求所选 ESI 与当前从站身份匹配。".into());
+        }
+        self.bridge()?.write_foe(package, progress)
+    }
+
     fn sdo(&mut self, index: u16, sub: u8, input: Option<String>, raw: bool) -> Result<Reply> {
         let state = self.fresh()?.state;
         if !matches!(state, 2 | 4 | 8) || self.armed { return Err("SDO 需要可用邮箱及锁定输出。".into()); }
@@ -395,6 +534,11 @@ impl Session {
 
     pub fn step(&mut self, now: Instant, wait: Option<f64>) {
         if let Some(trace) = &mut self.trace { trace.check(now); }
+        if self.lost {
+            self.deadline = None;
+            if self.reconnect_at.is_some_and(|at| now >= at) { self.reconnect(); }
+            return;
+        }
         if self.can_exchange() {
             let deadline = *self.deadline.get_or_insert(now);
             if now >= deadline {
@@ -404,7 +548,7 @@ impl Session {
                 self.skipped += missed;
             }
         } else { self.deadline = None; }
-        if self.open && !self.lost && now >= self.next_status { let _ = self.fresh(); }
+        self.poll_background_status(Instant::now());
     }
 
     fn exchange(&mut self, deadline: Option<Instant>, wait: Option<f64>) {
@@ -456,8 +600,8 @@ impl Session {
         let fresh = !self.lost && self.misses == 0 && self.good_wkc() && self.can_exchange();
         let map = self.mapping.as_ref();
         let trace = self.trace.as_ref().or(self.saved_trace.as_deref());
-        Snapshot { connected: self.open, online: self.open && !self.lost && self.misses == 0, status: self.status,
-            lost: self.lost,
+        Snapshot { connected: self.adapter.is_some(), online: self.open && !self.lost && self.misses == 0, status: self.status,
+            lost: self.lost, reconnect_pending: self.reconnect_at.is_some(), recoveries: self.recoveries,
             slave: self.slave.clone(), verified: self.verified, identity_matches: self.identity_matches(),
             armed: self.armed, last_auto_lock: self.last_auto_lock.clone(), dc_ns: self.dc_ns,
             cycle_ms: self.period.as_millis() as u32, early: self.early,
@@ -543,6 +687,7 @@ mod tests {
         fn status(&mut self) -> Result<Status> {
             self.status_override.get().unwrap_or(Ok(Status { state: self.state, al: 0 })).map_err(str::to_string)
         }
+        fn quick_status(&mut self) -> Option<Result<Status>> { Some(self.status()) }
         fn close(&mut self) { self.state = 1; }
         fn set_state(&mut self, state: i32) -> Result<()> { self.state = state; Ok(()) }
         fn mapping(&mut self, hints: Option<(usize, usize)>) -> Result<MappingSize> {
@@ -563,6 +708,13 @@ mod tests {
         }
         fn configure_dc(&mut self, _: u32, _: u32, _: i32) -> Result<()> {
             assert_eq!(self.state, 2);
+            Ok(())
+        }
+        fn write_foe(&mut self, package: &[u8], progress: &mut dyn FnMut(u32)) -> Result<()> {
+            assert_eq!(self.state, 2);
+            assert_eq!(package, b"\x09\0\0\0\x37\x4B\0\x00123456789");
+            progress(8);
+            progress(17);
             Ok(())
         }
     }
@@ -689,10 +841,127 @@ mod tests {
         al.set(Some(Err("mock AL timeout")));
         for _ in 0..5 { assert!(bus.fresh().is_err()); }
         let lost = bus.snapshot();
-        assert!(lost.connected && !lost.online && lost.lost);
+        assert!(lost.connected && !lost.online && lost.lost && lost.reconnect_pending);
         bus.disconnect();
+        bus.step(Instant::now() + RECONNECT_INTERVAL, None);
         let disconnected = bus.snapshot();
-        assert!(!disconnected.connected && !disconnected.lost);
+        assert!(!disconnected.connected && !disconnected.lost && !disconnected.reconnect_pending);
+    }
+
+    #[test]
+    fn background_al_query_leaves_pdo_slack_and_confirms_short_timeouts() {
+        let device = demo();
+        let (mut bus,_,al) = fixture(&device);
+        bus.action(Action::Import { devices: vec![device] }).unwrap();
+        bus.scan("bench",1,true).unwrap();
+        bus.request_state(4).unwrap();
+        bus.request_state(8).unwrap();
+        bus.action(Action::Arm { enabled:true }).unwrap();
+        let now = Instant::now();
+        bus.next_status = now;
+        al.set(Some(Err("short probe timed out")));
+        bus.deadline = Some(now + Duration::from_micros(100));
+        bus.poll_background_status(now);
+        assert!(!bus.confirm_status && bus.armed && bus.misses == 0);
+
+        bus.deadline = Some(now + Duration::from_millis(1));
+        bus.poll_background_status(now);
+        assert!(bus.confirm_status && bus.armed && bus.misses == 0);
+        let confirm_at = bus.next_status;
+        bus.deadline = Some(confirm_at + Duration::from_millis(1));
+        al.set(None);
+        bus.poll_background_status(confirm_at);
+        assert!(!bus.confirm_status && bus.armed && bus.misses == 0);
+
+        al.set(Some(Err("confirmed AL timeout")));
+        let due = bus.next_status;
+        bus.deadline = Some(due + Duration::from_millis(1));
+        bus.poll_background_status(due);
+        let confirm_at = bus.next_status;
+        bus.deadline = Some(confirm_at + Duration::from_millis(1));
+        bus.poll_background_status(confirm_at);
+        assert!(!bus.armed && bus.misses == 1);
+    }
+
+    #[test]
+    fn reconnect_retries_offline_and_restores_preop_with_zeroed_pdo() {
+        let device = demo();
+        let (mut bus,_,al) = fixture(&device);
+        bus.action(Action::Import { devices: vec![device] }).unwrap();
+        bus.scan("bench",1,true).unwrap();
+        bus.dc(None,1000.).unwrap();
+        bus.request_state(4).unwrap();
+        bus.request_state(8).unwrap();
+        bus.action(Action::Arm { enabled:true }).unwrap();
+        bus.field_operate(0,"44").unwrap();
+
+        let stale = Instant::now() - Duration::from_secs(1);
+        bus.last_al = Some(stale);
+        bus.last_pdo = Some(stale);
+        al.set(Some(Err("cable unplugged")));
+        for _ in 0..5 { assert!(bus.fresh().is_err()); }
+        let due = bus.reconnect_at.unwrap();
+        bus.step(due - Duration::from_millis(1), None);
+        assert!(bus.open);
+        bus.step(due, None);
+        let offline = bus.snapshot();
+        assert!(offline.connected && offline.lost && offline.reconnect_pending && !bus.open);
+        assert!(!offline.mapped && !offline.armed);
+
+        al.set(None);
+        bus.step(bus.reconnect_at.unwrap(), None);
+        let recovered = bus.snapshot();
+        assert!(recovered.connected && recovered.online && recovered.identity_matches);
+        assert!(recovered.status == Status { state:2, al:0 });
+        assert_eq!(recovered.recoveries,1);
+        assert_eq!(recovered.dc_ns,None);
+        assert!(!recovered.mapped && !recovered.armed && !recovered.reconnect_pending);
+        assert!(bus.action(Action::Arm { enabled:true }).is_err());
+        bus.request_state(4).unwrap();
+        assert_eq!(bus.mapping.as_ref().unwrap().output,vec![0,0]);
+    }
+
+    #[test]
+    fn foe_write_requires_preop_and_matching_esi() {
+        let device = demo();
+        let (mut bus,_,al) = fixture(&device);
+        let (package,_) = crate::foe::pack(b"123456789").unwrap();
+        assert!(bus.write_foe(&package, &mut |_| {}).is_err());
+        bus.scan("bench",1,true).unwrap();
+        assert!(bus.write_foe(&package, &mut |_| {}).unwrap_err().contains("ESI"));
+        bus.action(Action::Import { devices: vec![device] }).unwrap();
+        let mut updates = Vec::new();
+        bus.write_foe(&package, &mut |bytes| updates.push(bytes)).unwrap();
+        assert_eq!(updates, [8, 17]);
+        bus.request_state(4).unwrap();
+        bus.request_state(8).unwrap();
+        bus.action(Action::Arm { enabled:true }).unwrap();
+        assert!(bus.write_foe(&package, &mut |_| {}).unwrap_err().contains("PRE-OP"));
+        bus.request_state(2).unwrap();
+        al.set(Some(Ok(Status { state:2, al:0x001b })));
+        assert!(bus.write_foe(&package, &mut |_| {}).is_err());
+    }
+
+    #[test]
+    fn reconnect_rejects_a_different_slave() {
+        let device = demo();
+        let (mut bus,_,al) = fixture(&device);
+        bus.scan("bench",10,false).unwrap();
+        bus.last_al = Some(Instant::now() - Duration::from_secs(1));
+        al.set(Some(Err("original slave unplugged")));
+        for _ in 0..5 { assert!(bus.fresh().is_err()); }
+        bus.step(bus.reconnect_at.unwrap(), None);
+        assert!(!bus.open);
+
+        let mut replacement = device;
+        replacement.identity.revision += 1;
+        let (mut replacement_session,_,_) = fixture(&replacement);
+        bus.bridge = replacement_session.bridge.take();
+        bus.step(bus.reconnect_at.unwrap(), None);
+        let blocked = bus.snapshot();
+        assert!(blocked.connected && blocked.lost && !blocked.online && !blocked.reconnect_pending);
+        assert!(blocked.note.contains("不同的从站"));
+        assert!(!bus.open && !blocked.armed);
     }
 
     #[test]

@@ -18,6 +18,8 @@ mod win {
         fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32;
         fn CloseHandle(handle: *mut c_void) -> i32;
         fn GetCurrentProcess() -> *mut c_void;
+        fn GetCurrentThread() -> *mut c_void;
+        fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
         fn GetProcessTimes(handle: *mut c_void, created: *mut FileTime, exited: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
         fn GetActiveProcessorCount(group: u16) -> u32;
     }
@@ -56,10 +58,18 @@ mod win {
         let ticks = |t: FileTime| (u64::from(t.high) << 32) | u64::from(t.low);
         (ok != 0 && count > 0).then(|| (ticks(kernel) + ticks(user)) as f64 / (1e7 * f64::from(count)))
     }
+
+    pub fn set_bus_priority(raise: bool) {
+        // THREAD_PRIORITY_ABOVE_NORMAL = 1, THREAD_PRIORITY_NORMAL = 0.
+        unsafe { SetThreadPriority(GetCurrentThread(), i32::from(raise)); }
+    }
 }
 
 #[cfg(windows)]
-pub use win::{cpu, Timer};
+pub use win::{cpu, set_bus_priority, Timer};
+
+#[cfg(not(windows))]
+pub fn set_bus_priority(_: bool) {}
 
 #[cfg(not(windows))]
 pub struct Timer;

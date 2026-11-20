@@ -1,6 +1,7 @@
-use crate::{esi::{self, Device, Field, Identity}, live::Session, timing};
+use crate::{esi::{self, Device, Field, Identity}, foe, live::Session, timing};
 use serde::{Deserialize, Serialize};
 use std::{sync::{mpsc, Arc, Mutex}, thread, time::{Duration, Instant}};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use tokio::sync::oneshot;
 
 type Result<T> = std::result::Result<T, String>;
@@ -45,12 +46,20 @@ pub trait Bridge {
     fn open(&mut self, id: &str) -> Result<()>;
     fn identity(&mut self) -> Result<Slave>;
     fn status(&mut self) -> Result<Status>;
+    fn quick_status(&mut self) -> Option<Result<Status>> { None }
     fn close(&mut self);
     fn set_state(&mut self, state: i32) -> Result<()>;
     fn mapping(&mut self, online: Option<(usize, usize)>) -> Result<MappingSize>;
     fn exchange(&mut self, output: &[u8], input: &mut [u8], measure: bool) -> (i32, WireTiming);
     fn transfer(&mut self, index: u16, sub: u8, value: Option<Vec<u8>>) -> Result<Vec<u8>>;
     fn configure_dc(&mut self, assign: u32, ns: u32, shift: i32) -> Result<()>;
+    fn write_foe(&mut self, _package: &[u8], _progress: &mut dyn FnMut(u32)) -> Result<()> {
+        Err("桥接库不支持 FoE。".into())
+    }
+    fn read_sii(&mut self) -> Result<Vec<u8>> { Err("桥接库不支持 SII。".into()) }
+    fn write_sii(&mut self, _before: &[u8], _after: &[u8], _progress: &mut dyn FnMut(u32)) -> Result<()> {
+        Err("桥接库不支持 SII。".into())
+    }
 }
 
 #[derive(Deserialize)]
@@ -84,6 +93,7 @@ pub enum Reply {
 #[derive(Clone, Default, Serialize)]
 pub struct Snapshot {
     pub connected: bool, pub online: bool, pub lost: bool, pub status: Status, pub slave: Option<Slave>,
+    pub reconnect_pending: bool, pub recoveries: u64,
     pub verified: bool, pub identity_matches: bool, pub armed: bool, pub dc_ns: Option<u32>,
     pub cycle_ms: u32, pub early: bool, pub mapped: bool, pub expected: i32, pub wkc: i32,
     pub skipped: u64, pub bad_wkc: u64, pub cycles: u64, pub interval: f64, pub maximum: f64,
@@ -99,7 +109,17 @@ pub struct OutputLock { pub sequence: u64, pub cycle: u64, pub reason: String }
 struct Published { snapshot: Snapshot, plot: Vec<(u64, f64)> }
 
 #[derive(Serialize)]
-pub struct Telemetry { status: Snapshot, plot: Vec<(u64, f64)> }
+pub struct Telemetry { status: Snapshot, plot: Vec<(u64, f64)>, foe_progress: FoeProgress, sii_progress: FoeProgress }
+
+#[derive(Serialize)]
+struct FoeProgress { transfer_id: u32, acknowledged: u32 }
+
+impl FoeProgress {
+    fn read(value: &AtomicU64) -> Self {
+        let value = value.load(Ordering::Acquire);
+        Self { transfer_id: (value >> 32) as u32, acknowledged: value as u32 }
+    }
+}
 
 #[cfg(windows)]
 pub fn load_bridge() -> Result<Box<dyn Bridge>> {
@@ -118,9 +138,28 @@ enum Command {
     Disconnect(oneshot::Sender<Result<()>>),
     Control(Action, oneshot::Sender<Result<Reply>>),
     TakeTrace(oneshot::Sender<Result<Arc<timing::Trace>>>),
+    WriteFoe(Vec<u8>, u32, FoeTransfer, oneshot::Sender<Result<()>>),
+    ReadSii(oneshot::Sender<Result<Vec<u8>>>),
+    WriteSii(Vec<u8>, Vec<u8>, u32, FoeTransfer, oneshot::Sender<Result<()>>),
 }
 
-pub struct Bus { queue: mpsc::SyncSender<Command>, published: Arc<Mutex<Published>> }
+const IDLE: u8 = 0;
+const TRANSFERRING_FOE: u8 = 1;
+const SHUTTING_DOWN: u8 = 2;
+
+struct FoeTransfer(Arc<AtomicU8>);
+
+impl Drop for FoeTransfer {
+    fn drop(&mut self) { self.0.store(IDLE, Ordering::Release); }
+}
+
+pub struct Bus {
+    queue: mpsc::SyncSender<Command>,
+    published: Arc<Mutex<Published>>,
+    lifecycle: Arc<AtomicU8>,
+    foe_progress: Arc<AtomicU64>,
+    sii_progress: Arc<AtomicU64>,
+}
 
 impl Bus {
     pub fn start() -> std::io::Result<Self> {
@@ -131,11 +170,21 @@ impl Bus {
         let (sender, receiver) = mpsc::sync_channel(1);
         let published = Arc::new(Mutex::new(Published::default()));
         let view = published.clone();
+        let foe_progress = Arc::new(AtomicU64::new(0));
+        let worker_progress = foe_progress.clone();
+        let sii_progress = Arc::new(AtomicU64::new(0));
+        let sii_worker_progress = sii_progress.clone();
         thread::Builder::new().name("ethercat-soem".into()).spawn(move || {
             let mut session = create();
             let timer = timing::Timer::new();
             let mut refresh = Instant::now();
+            let mut raised_priority = false;
             loop {
+                let low_latency = session.can_exchange() && session.period.as_millis() == 1;
+                if raised_priority != low_latency {
+                    timing::set_bus_priority(low_latency);
+                    raised_priority = low_latency;
+                }
                 let mut wake = None;
                 let deadline = session.deadline.filter(|_| session.can_exchange());
                 let command = if let Some(deadline) = deadline.filter(|_| session.period.as_millis() == 1) {
@@ -160,6 +209,23 @@ impl Bus {
                     Some(Command::Status(sender)) => { let _ = sender.send(session.fresh()); }
                     Some(Command::Control(action, sender)) => { let _ = sender.send(session.action(action)); }
                     Some(Command::TakeTrace(sender)) => { let _ = sender.send(session.take_trace()); }
+                    Some(Command::WriteFoe(package, id, transfer, sender)) => {
+                        let prefix = u64::from(id) << 32;
+                        let result = session.write_foe(&package, &mut |acknowledged| {
+                            worker_progress.store(prefix | u64::from(acknowledged), Ordering::Release);
+                        });
+                        drop(transfer);
+                        let _ = sender.send(result);
+                    }
+                    Some(Command::ReadSii(sender)) => { let _ = sender.send(session.read_sii()); }
+                    Some(Command::WriteSii(before, image, id, transfer, sender)) => {
+                        let prefix = u64::from(id) << 32;
+                        let result = session.write_sii(&before,image,&mut |words| {
+                            sii_worker_progress.store(prefix | u64::from(words), Ordering::Release);
+                        });
+                        drop(transfer);
+                        let _ = sender.send(result);
+                    }
                     Some(Command::Disconnect(sender)) => {
                         session.disconnect();
                         let _ = sender.send(Ok(()));
@@ -177,7 +243,11 @@ impl Bus {
                 }
             }
         })?;
-        Ok(Self { queue: sender, published })
+        Ok(Self { queue: sender, published, lifecycle: Arc::new(AtomicU8::new(IDLE)), foe_progress, sii_progress })
+    }
+
+    pub fn begin_shutdown(&self) -> bool {
+        self.lifecycle.compare_exchange(IDLE, SHUTTING_DOWN, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
 
     async fn request<T>(&self, make: impl FnOnce(oneshot::Sender<Result<T>>) -> Command) -> Result<T> {
@@ -210,6 +280,31 @@ pub async fn disconnect(bus: tauri::State<'_, Bus>) -> Result<()> {
     bus.request(Command::Disconnect).await
 }
 
+#[tauri::command]
+pub async fn send_foe(bus: tauri::State<'_, Bus>, package: Vec<u8>, transfer_id: u32) -> Result<foe::TransferResult> {
+    let result = foe::validate(&package)?;
+    bus.lifecycle.compare_exchange(IDLE, TRANSFERRING_FOE, Ordering::AcqRel, Ordering::Acquire)
+        .map_err(|_| "已有 FoE 传输正在进行，或程序正在关闭。".to_string())?;
+    let transfer = FoeTransfer(bus.lifecycle.clone());
+    bus.foe_progress.store(u64::from(transfer_id) << 32, Ordering::Release);
+    bus.request(move |sender| Command::WriteFoe(package, transfer_id, transfer, sender)).await?;
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn read_sii(bus: tauri::State<'_, Bus>) -> Result<Vec<u8>> {
+    bus.request(Command::ReadSii).await
+}
+
+#[tauri::command]
+pub async fn write_sii(bus: tauri::State<'_, Bus>, before: Vec<u8>, image: Vec<u8>, transfer_id: u32) -> Result<()> {
+    bus.lifecycle.compare_exchange(IDLE, TRANSFERRING_FOE, Ordering::AcqRel, Ordering::Acquire)
+        .map_err(|_| "已有写入正在进行，或程序正在关闭。".to_string())?;
+    let transfer = FoeTransfer(bus.lifecycle.clone());
+    bus.sii_progress.store(u64::from(transfer_id) << 32, Ordering::Release);
+    bus.request(move |sender| Command::WriteSii(before,image,transfer_id,transfer,sender)).await
+}
+
 pub async fn shutdown(handle: &tauri::AppHandle) {
     use tauri::Manager;
     let bus = handle.state::<Bus>();
@@ -228,7 +323,8 @@ pub async fn shutdown(handle: &tauri::AppHandle) {
 pub fn telemetry(bus: tauri::State<'_, Bus>, after: Option<u64>) -> Result<Telemetry> {
     let view = bus.published.lock().map_err(|_| "周期快照不可用。")?;
     let after = after.filter(|&x| x <= view.snapshot.cycles).unwrap_or(0);
-    Ok(Telemetry { status: view.snapshot.clone(), plot: view.plot.iter().filter(|(cycle, _)| *cycle > after).copied().collect() })
+    Ok(Telemetry { status: view.snapshot.clone(), plot: view.plot.iter().filter(|(cycle, _)| *cycle > after).copied().collect(),
+        foe_progress: FoeProgress::read(&bus.foe_progress), sii_progress: FoeProgress::read(&bus.sii_progress) })
 }
 
 #[tauri::command]
@@ -349,6 +445,8 @@ mod tests {
         assert!(invoke("scan", r#"{"adapter":"unlisted-port"}"#).is_err());
         assert!(json("scan", r#"{"adapter":"explicit-port"}"#).contains(r#""status":{"state":2,"al":0}"#));
         assert_eq!(json("read_status", "{}"), r#"{"state":2,"al":0}"#);
+        assert!(invoke("send_foe", r#"{"package":[],"transferId":1}"#).is_err());
+        assert!(invoke("send_foe", r#"{"package":[9,0,0,0,55,75,0,0,49,50,51,52,53,54,55,56,57],"transferId":2}"#).is_err());
         assert_eq!(json("disconnect", "{}"), "null");
         assert!(invoke("read_status", "{}").is_err());
     }

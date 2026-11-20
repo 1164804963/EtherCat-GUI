@@ -19,6 +19,13 @@
   const message = byId("hardware-message");
   const dcToggle = byId("dc-toggle");
   const dcSettings = byId("dc-settings");
+  const handGroup = byId("hand-group");
+  const foeFile = byId("foe-file");
+  const foePackageFile = byId("foe-efw-file");
+  const foePack = byId("foe-pack");
+  const foeSend = byId("foe-send");
+  const foeStatus = byId("foe-status");
+  const maxFoePayload = 244 * 1024;
   const dcFrequency = new Intl.NumberFormat("zh-CN", {maximumFractionDigits:3});
   const tabs = [...document.querySelectorAll("#live-tabs [role=tab]")];
   const stateButtons = [...document.querySelectorAll("[data-target]")];
@@ -37,9 +44,16 @@
   const dictionaries = [sdoDictionary,handDictionary];
   let axes = [];
   let handRx = new Map(), handTx = new Map();
+  let temperatureFields = [];
+  const touchGroups = new Map();
   let permissions = "";
   let lastStateNote = "";
   let lastLockSequence = 0;
+  let lastRecovery = 0;
+  let foePackage = null;
+  let foeTransfer = null;
+  let foeTransferId = 0;
+  let siiBackup = null, siiPreview = null, siiTransfer = null, siiTransferId = 0;
   let renderPending = false;
 
   const hex = (value, width) => "0x" + value.toString(16).toUpperCase().padStart(width,"0");
@@ -110,7 +124,7 @@
   function refreshControls(force = false) {
     const state = frame.status.state;
     const key = [busy,frame.connected,frame.online,frame.verified,frame.identity_matches,frame.armed,
-      frame.mapped,state,frame.wkc,frame.expected,frame.trace_active,frame.trace_present,adapters.value,
+      frame.mapped,state,frame.status.al,frame.wkc,frame.expected,frame.trace_active,frame.trace_present,adapters.value,
       periodMs.value,devices.value,byId("dc-mode").value].join("|");
     if (!force && key === permissions) return;
     permissions = key;
@@ -144,6 +158,58 @@
     byId("trace-start").disabled = busy || frame.trace_present || !frame.online || !frame.mapped || ![4,8].includes(state);
     byId("trace-long").disabled = busy || !!frame.trace_present;
     byId("trace-save").disabled = busy || !frame.trace_present;
+    const foeUnavailable = !frame.online ? "连接从站后可进行传输。" :
+      state !== 2 || frame.status.al !== 0 ? "请将从站切换到正常 PRE-OP。" :
+      !frame.identity_matches ? "请导入并选择与从站匹配的 ESI。" :
+      frame.armed ? "请先锁定 PDO 输出。" : "";
+    setText(byId("foe-availability"),foeUnavailable);
+    foeFile.disabled = foePackageFile.disabled = busy;
+    foePack.disabled = busy || !validFoeFile(foeFile.files[0]);
+    foeSend.disabled = busy || !!foeUnavailable || !foePackage;
+    const siiReady = !busy && frame.online && state === 1 && frame.status.al === 0 && !frame.armed;
+    byId("sii-backup").disabled = !siiReady;
+    byId("sii-input").disabled = busy;
+    setText(byId("sii-requirement"), !frame.online ? "连接从站后切到 INIT。" :
+      state !== 1 || frame.status.al !== 0 || frame.armed ? "请切到正常 INIT，保持 PDO 输出锁定。" :
+      !siiBackup ? "请点击「读取并备份」，保存 EEPROM 备份后才能预览和刷写。" :
+      !siiPreview ? "请先选择有效的 ESI 或 SII 文件，生成预览。" :
+      siiPreview.changed_words === 0 ? "预览与备份一致。可回读校验当前 EEPROM。" : "");
+    byId("sii-write").disabled = !siiReady || !siiBackup || !siiPreview;
+    setText(byId("sii-write"),siiPreview?.changed_words === 0 ? "校验当前镜像" : "刷写并校验");
+  }
+
+  function validFoeFile(file) {
+    return file && /\.bin$/i.test(file.name) && file.size >= 8 && file.size <= maxFoePayload;
+  }
+
+  function selectFoePackage(file) {
+    foePackage = file && /\.efw$/i.test(file.name) && file.size >= 16 && file.size <= maxFoePayload + 8 ? file : null;
+    setText(byId("foe-efw-name"),file ? `${file.name} · ${file.size} 字节` : "未选择 EFW");
+    byId("foe-progress").hidden = true;
+    refreshControls(true);
+  }
+
+  function showFoeProgress(acknowledged, complete = false) {
+    const total = foeTransfer.size;
+    const bytes = Math.min(Math.max(acknowledged, foeTransfer.acknowledged), total);
+    foeTransfer.acknowledged = bytes;
+    const percent = complete ? 100 : Math.min(99, Math.floor(bytes * 100 / total));
+    byId("foe-progress-bar").value = percent;
+    const pending = !complete && bytes === total ? " · 等待末包确认" : "";
+    setText(byId("foe-progress-label"), `${percent}% · 已确认 ${bytes} / ${total} 字节${pending}`);
+  }
+
+  function clearSii() {
+    siiBackup = siiPreview = null;
+    setText(byId("sii-preview"),"");
+    byId("sii-progress").hidden = true;
+  }
+
+  function showSiiProgress(words, complete = false) {
+    const limit = siiTransfer.words;
+    const count = Math.min(limit,words);
+    byId("sii-bar").value = complete ? 100 : Math.min(99,Math.floor(count * 100 / limit));
+    setText(byId("sii-count"),`${count} / ${limit} 字${count === limit ? complete ? " · 校验通过" : " · 正在回读校验" : ""}`);
   }
 
   function setLayout(next, clearDrafts = false) {
@@ -151,6 +217,7 @@
     const sameDevice = layout.device && next?.device && ["vendor", "product", "revision"].every(key =>
       layout.device.identity[key] === next.device.identity[key]);
     layout = next ?? emptyLayout;
+    setText(byId("hand-title"),layout.device?.name?.trim() || "灵巧手");
     if (!sameDevice) {
       for (const dictionary of dictionaries) dictionary.selection = null;
       sdoResults.clear();
@@ -179,6 +246,7 @@
     const [receive, transmit] = layout.online ?? [layout.device?.rx ?? [], layout.device?.tx ?? []];
     handRx = new Map(receive.map(entry => [fieldKey(entry.index, entry.sub), entry]));
     handTx = new Map(transmit.map(entry => [fieldKey(entry.index, entry.sub), entry]));
+    configureHandSensors(layout.device?.tx ?? [], sameDevice);
     buildPdo(receive, transmit);
     buildSdo();
     refreshControls(true);
@@ -375,15 +443,39 @@
     });
   }
 
-  function readSamples(index, count) {
-    if (!layout.hand || !frame.input) return null;
-    const result = [];
-    for (let sub = 1; sub <= count; sub++) {
-      const field = handTx.get(fieldKey(index, sub));
-      if (!field) return null;
-      result.push(Number(read(frame.input,field)));
+  function configureHandSensors(entries, sameDevice) {
+    const fieldsAt = index => [...new Map(entries.filter(field =>
+      field.index === index && field.sub > 0 && field.kind === "USINT" && field.bits === 8
+    ).map(field => [field.sub,field])).values()].sort((a,b) => a.sub - b.sub);
+    temperatureFields = fieldsAt(0x6001);
+    setText(byId("hand-temperature-title"), temperatureFields.length ? `温度采样 · ${temperatureFields.length} 点` : "温度采样");
+    const previousGroup = handGroup.value;
+    touchGroups.clear();
+    handGroup.replaceChildren();
+    for (let index = 0x6002; index <= 0x6006; index++) {
+      const fields = fieldsAt(index);
+      if (!fields.length) continue;
+      const key = String(index);
+      touchGroups.set(key,fields);
+      handGroup.add(new Option(`触觉 ${index - 0x6001}`,key));
     }
-    return result;
+    if (sameDevice && touchGroups.has(previousGroup)) handGroup.value = previousGroup;
+    handGroup.hidden = touchGroups.size === 0;
+    handGroup.disabled = touchGroups.size < 2;
+    updateTouchTitle();
+  }
+
+  function updateTouchTitle() {
+    const count = touchGroups.get(handGroup.value)?.length;
+    setText(byId("hand-touch-title"), count ? `触觉采样 · ${count} 点` : "触觉采样");
+  }
+
+  function readSamples(fields) {
+    if (!fields?.length || !layout.online || !frame.verified || !frame.input) return null;
+    const identity = layout.device?.identity;
+    if (!identity || !["vendor", "product", "revision"].every(key => identity[key] === frame.slave?.[key])) return null;
+    const values = fields.map(({index,sub}) => Number(read(frame.input,handTx.get(fieldKey(index,sub)))));
+    return values.every(Number.isFinite) ? values : null;
   }
 
   function drawSensor(canvas, values) {
@@ -430,6 +522,7 @@
     const badge = byId("slave-state-badge");
     const wkc = byId("header-wkc");
     const al = byId("header-al");
+    const reconnect = byId("header-reconnect");
     const hasAlError = online && (status.al !== 0 || (status.state & 16) !== 0);
     const wkcVisible = online && frame.mapped && frame.expected > 0;
 
@@ -454,6 +547,8 @@
     if (wkcVisible) setText(wkc, `WKC ${frame.wkc}/${frame.expected}`);
     al.hidden = !hasAlError;
     if (hasAlError) setText(al, `AL ${hex(status.al,4)}`);
+    reconnect.hidden = !connected || !lost;
+    if (!reconnect.hidden) setText(reconnect,frame.reconnect_pending ? "自动重连中" : "请断开后重扫");
   }
 
   function render() {
@@ -513,8 +608,8 @@
         setText(axis.torque, layout.hand ? read(frame.input,handTx.get(fieldKey(0x6000, i+7))) : "—");
         setText(axis.sent, layout.hand && frame.output ? [1,7,13].map(sub => read(frame.output,handRx.get(fieldKey(0x7000, i+sub)))).join(" / ") : "—");
       });
-      drawSensor(byId("hand-temperature"),readSamples(0x6001,64));
-      drawSensor(byId("hand-touch"),readSamples(0x6002 + Number(byId("hand-group").value),48));
+      drawSensor(byId("hand-temperature"),readSamples(temperatureFields));
+      drawSensor(byId("hand-touch"),readSamples(touchGroups.get(handGroup.value)));
     } else if (activeTab === "live-log") {
       setText(byId("trace-state"),frame.trace_present ?
         (frame.trace_active ? "采集中" : "采样已停止，可保存") + " · " + frame.trace_seconds.toFixed(1) + " 秒" : "");
@@ -569,6 +664,7 @@
   byId("scan").addEventListener("click", () => run("扫描从站", async () => {
     if (!adapters.value || !periodMs.reportValidity()) return false;
     const connection = await invoke("scan",{adapter:adapters.value,periodMs:Number(periodMs.value),early:early.checked});
+    clearSii();
     sdoResults.clear();
     frame = {...frame,connected:true,online:true,lost:false,slave:connection.slave,status:connection.status};
     timeline = [];
@@ -576,6 +672,7 @@
   }));
   byId("disconnect").addEventListener("click", () => run("断开", async () => {
     await invoke("disconnect");
+    clearSii();
     sdoResults.clear();
     frame = {...frame,connected:false,online:false,lost:false,mapped:false,verified:false,armed:false,slave:null,status:{state:0,al:0},output:null,input:null,dc_ns:null};
     timeline = [];
@@ -605,7 +702,10 @@
   byId("live-lock").addEventListener("click", () => run("锁定并清零", () => control({kind:"arm",enabled:false})));
   byId("sdo-filter").addEventListener("input", buildSdoList);
   byId("hand-all").addEventListener("click", () => sendAxes([0,1,2,3,4,5]));
-  byId("hand-group").addEventListener("change", scheduleRender);
+  handGroup.addEventListener("change", () => {
+    updateTouchTitle();
+    scheduleRender();
+  });
   byId("hand-read").addEventListener("click", () => run("批量读取设备信息与配置", async () => {
     let readCount = 0, failed = 0, skipped = 0;
     for (const {entry} of handDictionary.rows.values()) {
@@ -645,6 +745,152 @@
     const path = await invoke("save_trace");
     return path ? "已保存 " + path : "已取消保存。";
   }));
+  foeFile.addEventListener("change", () => {
+    const file = foeFile.files[0];
+    setText(byId("foe-file-name"),file ? `${file.name} · ${file.size} 字节` : "未选择固件");
+    setText(foeStatus,file && !validFoeFile(file) ? "请选择 8–249856 字节的 APP 固件 BIN。" : "");
+    foePackageFile.value = "";
+    selectFoePackage(null);
+  });
+  foePack.addEventListener("click", () => {
+    const file = foeFile.files[0];
+    if (foePack.disabled || !validFoeFile(file)) return;
+    run("生成 EFW", async () => {
+      try {
+        const payload = Array.from(new Uint8Array(await file.arrayBuffer()));
+        const result = await invoke("pack_foe", {payload, filename:file.name});
+        if (!result) {
+          setText(foeStatus,"已取消保存 EFW。");
+          return "已取消保存 EFW";
+        }
+        const name = result.path.split(/[\\/]/).pop();
+        foePackageFile.value = "";
+        selectFoePackage(new File([Uint8Array.from(result.package)], name));
+        setText(foeStatus,`已保存 ${result.path} · CRC16 ${hex(result.crc16,4)}`);
+        return `已生成 EFW · ${name}`;
+      } catch (error) {
+        setText(foeStatus,`生成 EFW 失败 · ${String(error)}`);
+        throw error;
+      }
+    });
+  });
+  foePackageFile.addEventListener("change", () => {
+    const file = foePackageFile.files[0];
+    selectFoePackage(file);
+    setText(foeStatus,file && !foePackage ? "请选择包含有效长度的 .efw 固件包。" : "");
+  });
+  foeSend.addEventListener("click", () => {
+    const file = foePackage;
+    if (foeSend.disabled || !file || !frame.slave) return;
+    const target = ["vendor", "product", "revision"].map(key => hex(frame.slave[key],8)).join(" / ");
+    if (!confirm(`确认通过 FoE 将 ${file.name} 写入下面的从站？\n${layout.device?.name ?? ""}\n厂商 / 产品 / 修订号  ${target}`)) return;
+    run("FoE 固件传输", async () => {
+      const transferId = ++foeTransferId;
+      foeTransfer = {id:transferId, size:file.size, acknowledged:0};
+      byId("foe-progress").hidden = false;
+      showFoeProgress(0);
+      setText(foeStatus,"正在写入从站，请保持供电和网线连接。");
+      try {
+        const packageBytes = Array.from(new Uint8Array(await file.arrayBuffer()));
+        const result = await invoke("send_foe", {package:packageBytes,transferId});
+        showFoeProgress(result.package_bytes,true);
+        setText(foeStatus,`从站已确认接收 · BIN ${result.payload_bytes} 字节 · EFW ${result.package_bytes} 字节 · CRC16 ${hex(result.crc16,4)}。请按设备流程重启后核对固件版本。`);
+        return `FoE 传输完成 · ${file.name} · CRC16 ${hex(result.crc16,4)}`;
+      } catch (error) {
+        setText(foeStatus,`FoE 传输失败 · ${String(error)}`);
+        throw error;
+      } finally {
+        foeTransfer = null;
+      }
+    });
+  });
+  byId("sii-backup").addEventListener("click", () => run("备份 EEPROM", async () => {
+    clearSii();
+    setText(byId("sii-status"),"正在读取 EEPROM…");
+    try {
+      const image = await invoke("read_sii");
+      const path = await invoke("save_sii_backup",{image});
+      if (path) siiBackup = image;
+      const message = path ? `备份已保存 · ${path}` : "已取消保存备份。";
+      setText(byId("sii-status"),message);
+      const file = byId("sii-input").files[0];
+      if (path && file) await previewSii(file);
+      return message;
+    } catch (error) {
+      setText(byId("sii-status"),String(error));
+      throw error;
+    }
+  }));
+  byId("sii-input").addEventListener("change", () => {
+    const file = byId("sii-input").files[0];
+    siiPreview = null;
+    setText(byId("sii-preview"),"");
+    setText(byId("sii-file-name"),file?.name ?? "未选择文件");
+    byId("sii-progress").hidden = true;
+    if (siiBackup && file) run("预览 SII", () => previewSii(file));
+    else {
+      setText(byId("sii-status"),file ? "文件已选中，保存 EEPROM 备份后会自动预览。" : "");
+      refreshControls(true);
+    }
+  });
+
+  async function previewSii(file) {
+    try {
+      const xml = /\.xml$/i.test(file.name);
+      if (xml ? file.size > 16000000 : file.size !== 2048) throw Error("请选择 ESI XML 或 2048 字节的 SII 镜像。");
+      const contents = xml ? {xml:await bytesToXml(file),image:null} : {xml:null,image:Array.from(new Uint8Array(await file.arrayBuffer()))};
+      siiPreview = await invoke("sii_preview",{before:siiBackup,...contents});
+      const {vendor,product,revision} = siiPreview.identity;
+      const details = `${siiPreview.name} · 2048 字节 · 厂商 ${hex(vendor,8)} · 产品 ${hex(product,8)} · 修订 ${hex(siiPreview.revision_before,8)} → ${hex(revision,8)} · 序列号 ${hex(siiPreview.serial,8)} · ${siiPreview.changed_words} 个字有变化`;
+      const offsets = siiPreview.first_changed_offsets.map(offset => hex(offset,4)).join("、");
+      setText(byId("sii-preview"),offsets ? `${details} · 变化偏移 ${offsets}${siiPreview.changed_words > 12 ? "…" : ""}` : details);
+      setText(byId("sii-status"),xml ? "ESI 启动配置预览已生成。" : "完整 SII 镜像已校验，保留板卡序列号。");
+    } catch (error) {
+      setText(byId("sii-status"),String(error));
+      throw error;
+    }
+  }
+  byId("sii-write").addEventListener("click", () => {
+    if (byId("sii-write").disabled || !siiBackup || !siiPreview) return;
+    if (siiPreview.changed_words === 0) {
+      run("校验 EEPROM", async () => {
+        try {
+          const current = await invoke("read_sii");
+          const expected = siiPreview.image;
+          if (current.length !== expected.length || current.some((byte,i) => byte !== expected[i])) {
+            clearSii();
+            throw Error("EEPROM 已变化，请重新读取、保存备份后再预览。");
+          }
+          const message = "回读校验通过 · 当前 EEPROM 与预览一致。";
+          setText(byId("sii-status"),message);
+          return message;
+        } catch (error) {
+          setText(byId("sii-status"),String(error));
+          throw error;
+        }
+      });
+      return;
+    }
+    if (!confirm(`确认刷写从站 EEPROM？\n${byId("sii-preview").textContent}\n写入期间请保持供电和网线连接。`)) return;
+    run("刷写 EEPROM", async () => {
+      siiTransfer = {id:++siiTransferId,words:siiPreview.changed_words};
+      byId("sii-progress").hidden = false;
+      showSiiProgress(0);
+      try {
+        await invoke("write_sii",{before:siiBackup,image:siiPreview.image,transferId:siiTransfer.id});
+        showSiiProgress(siiTransfer.words,true);
+        const message = "EEPROM 写入并逐字节回读通过。请重新上电后再扫描从站。";
+        setText(byId("sii-status"),message);
+        return message;
+      } catch (error) {
+        setText(byId("sii-status"),String(error));
+        throw error;
+      } finally {
+        siiTransfer = null;
+        siiBackup = siiPreview = null;
+      }
+    });
+  });
   document.querySelector(".raw-data").addEventListener("toggle", scheduleRender);
   window.addEventListener("resize", scheduleRender);
 
@@ -654,6 +900,22 @@
       if (next.status.cycles < (timeline.at(-1)?.[0] ?? 0) || !next.status.mapped) timeline = [];
       if (next.plot.length) timeline = timeline.concat(next.plot).slice(-2000);
       frame = next.status;
+      if (foeTransfer && next.foe_progress?.transfer_id === foeTransfer.id) {
+        showFoeProgress(next.foe_progress.acknowledged);
+      }
+      if (siiTransfer && next.sii_progress?.transfer_id === siiTransfer.id) showSiiProgress(next.sii_progress.acknowledged);
+      if (!busy && frame.online && frame.recoveries > lastRecovery) {
+        await run("更新重连状态", async () => {
+          const recovered = await control({kind:"layout"});
+          lastRecovery = frame.recoveries;
+          clearSii();
+          sdoResults.clear();
+          timeline = [];
+          setLayout(recovered,true);
+          setText(message,"已重连 · PRE-OP · PDO 输出锁定");
+          return false;
+        });
+      }
       scheduleRender();
     } catch (error) {
       if (!busy) setText(message,String(error));

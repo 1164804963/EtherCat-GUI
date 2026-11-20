@@ -134,6 +134,15 @@ button:disabled, input:disabled, select:disabled { opacity: .5; cursor: default;
 .sdo-manual summary { cursor: pointer; }
 .event-log { max-height: 390px; overflow: auto; padding: 0 0 0 27px; color: var(--subtle); }
 .live-sensors { margin-top: 17px; }
+#foe-file-name, #foe-efw-name, #foe-status { overflow-wrap: anywhere; }
+#sii-status, #sii-preview, #sii-file-name { overflow-wrap: anywhere; }
+.file-button:has(#sii-input:disabled) { opacity: .55; cursor: default; }
+#foe-status:empty { display: none; }
+.foe-progress { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.foe-progress progress { width: min(100%, 26rem); height: 12px; accent-color: var(--accent); }
+.foe-progress span { font-variant-numeric: tabular-nums; }
+#hand-title { overflow-wrap: anywhere; }
+#hand-all { flex: none; }
 canvas { display: block; width: 100%; }
 .feedback { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .sensor canvas { height: 180px; margin-top: 10px; }
