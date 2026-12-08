@@ -55,6 +55,41 @@
   let foeTransferId = 0;
   let siiBackup = null, siiPreview = null, siiTransfer = null, siiTransferId = 0;
   let renderPending = false;
+  let lastPdoCycle = -1;
+  let lastPdoDataFlag = "";
+  let handReading = false;
+  let cancelHandRead = false;
+  const pdoScroll = document.querySelector("#live-pdo .data-scroll");
+  const confirmDialog = byId("confirm-dialog");
+  const confirmMessage = byId("confirm-message");
+  const confirmOk = byId("confirm-ok");
+  const confirmCancel = byId("confirm-cancel");
+
+  function confirmAction(text) {
+    if (!confirmDialog || typeof confirmDialog.showModal !== "function") {
+      return Promise.resolve(window.confirm(text));
+    }
+    return new Promise(resolve => {
+      confirmMessage.textContent = text;
+      const cleanup = accepted => {
+        confirmOk.removeEventListener("click", onOk);
+        confirmCancel.removeEventListener("click", onCancel);
+        confirmDialog.removeEventListener("cancel", onCancel);
+        if (confirmDialog.open) confirmDialog.close();
+        resolve(accepted);
+      };
+      const onOk = () => cleanup(true);
+      const onCancel = event => {
+        if (event?.type === "cancel") event.preventDefault();
+        cleanup(false);
+      };
+      confirmOk.addEventListener("click", onOk);
+      confirmCancel.addEventListener("click", onCancel);
+      confirmDialog.addEventListener("cancel", onCancel);
+      confirmDialog.showModal();
+      confirmCancel.focus();
+    });
+  }
 
   const hex = (value, width) => "0x" + value.toString(16).toUpperCase().padStart(width,"0");
   const addr = entry => hex(entry.index,4) + ":" + hex(entry.sub,2).slice(2);
@@ -152,12 +187,15 @@
     for (const dictionary of dictionaries) refreshDictionaryControls(dictionary,mailbox);
     byId("hand-read").disabled = !mailbox || !frame.identity_matches ||
       ![...handDictionary.rows.values()].some(row => row.entry.read_states & state);
+    byId("hand-read-cancel").hidden = !handReading;
+    byId("hand-read-cancel").disabled = !handReading || cancelHandRead;
     byId("raw-read").disabled = byId("raw-write").disabled = !mailbox;
     byId("dc-apply").disabled = busy || !frame.online || (!!byId("dc-mode").value && (!frame.identity_matches || !frame.slave?.dc));
     byId("dc-hz").disabled = busy || !byId("dc-mode").value;
     byId("trace-start").disabled = busy || frame.trace_present || !frame.online || !frame.mapped || ![4,8].includes(state);
     byId("trace-long").disabled = busy || !!frame.trace_present;
     byId("trace-save").disabled = busy || !frame.trace_present;
+    byId("trace-discard").disabled = busy || !frame.trace_present;
     const foeUnavailable = !frame.online ? "连接从站后可进行传输。" :
       state !== 2 || frame.status.al !== 0 ? "请将从站切换到正常 PRE-OP。" :
       !frame.identity_matches ? "请导入并选择与从站匹配的 ESI。" :
@@ -243,17 +281,21 @@
       for (const axis of axes) axis.inputs.forEach(el => { el.value = ""; });
       byId("raw-result").textContent = "";
     }
+    const savedDrafts = clearDrafts ? null : new Map(
+      pdoRows.filter(row => row.edit && row.edit.value !== "").map(row => [row.field.offset, row.edit.value])
+    );
     const [receive, transmit] = layout.online ?? [layout.device?.rx ?? [], layout.device?.tx ?? []];
     handRx = new Map(receive.map(entry => [fieldKey(entry.index, entry.sub), entry]));
     handTx = new Map(transmit.map(entry => [fieldKey(entry.index, entry.sub), entry]));
     configureHandSensors(layout.device?.tx ?? [], sameDevice);
-    buildPdo(receive, transmit);
+    buildPdo(receive, transmit, savedDrafts);
+    lastPdoCycle = -1;
     buildSdo();
     refreshControls(true);
     scheduleRender();
   }
 
-  function buildPdo(rx, tx) {
+  function buildPdo(rx, tx, savedDrafts = null) {
     const body = byId("live-pdo-rows");
     body.replaceChildren();
     pdoRows = [];
@@ -263,10 +305,13 @@
         for (const fieldText of [direction,hex(field.pdo,4),addr(field),field.name || (field.index ? "在线字段" : "填充"), (field.kind || "RAW") + " · " + field.bits + " bit"]) cell(row,fieldText);
         const current = cell(row,"—");
         const editCell = cell(row);
-        const view = {direction,field,current};
+        const view = {el:row,direction,field,current};
         if (direction === "RxPDO" && field.index && layout.online) {
           view.edit = input("待写值 " + addr(field));
           view.edit.size = 6;
+          if (savedDrafts && savedDrafts.has(field.offset)) {
+            view.edit.value = savedDrafts.get(field.offset);
+          }
           view.write = button("应用", () => run("写入 " + addr(field), async () => {
             await control({kind:"pdo",offset:field.offset,value:view.edit.value});
           }));
@@ -277,6 +322,23 @@
       }
     }
     if (!pdoRows.length) cell(body.insertRow(),"未导入 ESI，或暂无在线 PDO 字段。").colSpan = 7;
+  }
+
+  function updateVisiblePdoRows(force = false) {
+    const dataFlag = (layout.online ? "1" : "0") + "|" + (frame.input ? "1" : "0") + "|" + (frame.output ? "1" : "0");
+    if (!force && frame.cycles === lastPdoCycle && dataFlag === lastPdoDataFlag) return;
+    lastPdoCycle = frame.cycles ?? -1;
+    lastPdoDataFlag = dataFlag;
+    const top = pdoScroll ? pdoScroll.scrollTop - 120 : 0;
+    const bottom = pdoScroll ? pdoScroll.scrollTop + pdoScroll.clientHeight + 120 : Infinity;
+    for (const row of pdoRows) {
+      if (pdoScroll) {
+        const rowTop = row.el.offsetTop;
+        const rowBottom = rowTop + row.el.offsetHeight;
+        if (rowBottom < top || rowTop > bottom) continue;
+      }
+      setText(row.current, layout.online ? read(row.direction === "TxPDO" ? frame.input : frame.output, row.field) : "—");
+    }
   }
 
   function createDictionary(prefix, bodyId) {
@@ -375,11 +437,11 @@
     buildSdoList();
   }
 
-  function operateSdo({nodes,selected}, write) {
-    if (!selected) return;
+  async function operateSdo({nodes,selected}, write) {
+    if (!selected || busy) return;
     const {entry} = selected;
     const value = write ? nodes.input.value : null;
-    if (write && !confirm("确认写入 " + addr(entry) + "？")) return;
+    if (write && !(await confirmAction("确认写入 " + addr(entry) + "？"))) return;
     run((write ? "写入 " : "读取 ") + addr(entry), () => transferSdo(entry,value));
   }
 
@@ -493,7 +555,7 @@
     const {ctx,width,height} = surface;
     const pad = 46, graphWidth = width - pad - 10;
     const points = timeline.slice(-Math.max(120, Math.floor(graphWidth)));
-    const target = frame.cycle_ms || Number(periodMs.value);
+    const target = Math.max(1, frame.cycle_ms || Number(periodMs.value) || 1);
     const top = Math.max(2 * target, ...points.map(v => v[1] / 1000));
     const y = ms => height - 11 - (height - 20) * ms / top;
     ctx.font = '12px "Segoe UI", sans-serif';
@@ -599,7 +661,7 @@
       if (byId("live-raw").parentElement.open) {
         setText(byId("live-raw"),"RxPDO " + rawHex(frame.output) + "\nTxPDO " + rawHex(frame.input));
       }
-      for (const row of pdoRows) setText(row.current, layout.online ? read(row.direction === "TxPDO" ? frame.input : frame.output,row.field) : "—");
+      updateVisiblePdoRows();
       drawLivePlot();
     } else if (activeTab === "live-hand") {
       setText(byId("hand-match"),layout.hand ? "六轴布局已核对，显示原始值。" : "当前设备未匹配现有六轴布局。");
@@ -696,8 +758,9 @@
     setLayout(await control({kind:"state",target}),target < 4);
     timeline = [];
   })));
-  byId("live-arm").addEventListener("click", () => {
-    if (confirm("解锁后允许向从站下发 PDO 输出。确认台架可以接收命令？")) run("解锁输出", () => control({kind:"arm",enabled:true}));
+  byId("live-arm").addEventListener("click", async () => {
+    if (busy) return;
+    if (await confirmAction("解锁后允许向从站下发 PDO 输出。确认台架可以接收命令？")) run("解锁输出", () => control({kind:"arm",enabled:true}));
   });
   byId("live-lock").addEventListener("click", () => run("锁定并清零", () => control({kind:"arm",enabled:false})));
   byId("sdo-filter").addEventListener("input", buildSdoList);
@@ -706,17 +769,31 @@
     updateTouchTitle();
     scheduleRender();
   });
+  byId("hand-read-cancel").addEventListener("click", () => {
+    cancelHandRead = true;
+    refreshControls(true);
+  });
   byId("hand-read").addEventListener("click", () => run("批量读取设备信息与配置", async () => {
     let readCount = 0, failed = 0, skipped = 0;
-    for (const {entry} of handDictionary.rows.values()) {
-      if (!(entry.read_states & frame.status.state)) { skipped++; continue; }
-      try { await transferSdo(entry); readCount++; } catch { failed++; }
+    handReading = true;
+    cancelHandRead = false;
+    refreshControls(true);
+    try {
+      for (const {entry} of handDictionary.rows.values()) {
+        if (cancelHandRead) break;
+        if (!(entry.read_states & frame.status.state)) { skipped++; continue; }
+        try { await transferSdo(entry); readCount++; } catch { failed++; }
+      }
+      return (cancelHandRead ? "已中止读取" : "读取完毕") + " · 成功 " + readCount + " · 失败 " + failed + " · 跳过 " + skipped;
+    } finally {
+      handReading = false;
+      cancelHandRead = false;
     }
-    return "读取完毕 · 成功 " + readCount + " · 失败 " + failed + " · 跳过 " + skipped;
   }));
   for (const [id,write] of [["raw-read",false],["raw-write",true]]) {
-    byId(id).addEventListener("click", () => {
-      if (write && !confirm("确认执行手工 SDO 写入？")) return;
+    byId(id).addEventListener("click", async () => {
+      if (busy) return;
+      if (write && !(await confirmAction("确认执行手工 SDO 写入？"))) return;
       run("手工 SDO " + (write ? "写入" : "读取"), async () => {
         const reply = await control({kind:"sdo",raw:true,index:addressInput("raw-index",65535),sub:addressInput("raw-sub",255),
           value:write ? byId("raw-input").value : null});
@@ -745,6 +822,12 @@
     const path = await invoke("save_trace");
     return path ? "已保存 " + path : "已取消保存。";
   }));
+  byId("trace-discard").addEventListener("click", async () => {
+    if (busy) return;
+    if (await confirmAction("确认丢弃当前未保存的 PDO 计时记录？")) {
+      run("丢弃计时记录", () => control({kind:"discard_trace"}));
+    }
+  });
   foeFile.addEventListener("change", () => {
     const file = foeFile.files[0];
     setText(byId("foe-file-name"),file ? `${file.name} · ${file.size} 字节` : "未选择固件");
@@ -779,11 +862,11 @@
     selectFoePackage(file);
     setText(foeStatus,file && !foePackage ? "请选择包含有效长度的 .efw 固件包。" : "");
   });
-  foeSend.addEventListener("click", () => {
+  foeSend.addEventListener("click", async () => {
     const file = foePackage;
-    if (foeSend.disabled || !file || !frame.slave) return;
+    if (busy || foeSend.disabled || !file || !frame.slave) return;
     const target = ["vendor", "product", "revision"].map(key => hex(frame.slave[key],8)).join(" / ");
-    if (!confirm(`确认通过 FoE 将 ${file.name} 写入下面的从站？\n${layout.device?.name ?? ""}\n厂商 / 产品 / 修订号  ${target}`)) return;
+    if (!(await confirmAction(`确认通过 FoE 将 ${file.name} 写入下面的从站？\n${layout.device?.name ?? ""}\n厂商 / 产品 / 修订号  ${target}`))) return;
     run("FoE 固件传输", async () => {
       const transferId = ++foeTransferId;
       foeTransfer = {id:transferId, size:file.size, acknowledged:0};
@@ -850,8 +933,8 @@
       throw error;
     }
   }
-  byId("sii-write").addEventListener("click", () => {
-    if (byId("sii-write").disabled || !siiBackup || !siiPreview) return;
+  byId("sii-write").addEventListener("click", async () => {
+    if (busy || byId("sii-write").disabled || !siiBackup || !siiPreview) return;
     if (siiPreview.changed_words === 0) {
       run("校验 EEPROM", async () => {
         try {
@@ -871,7 +954,7 @@
       });
       return;
     }
-    if (!confirm(`确认刷写从站 EEPROM？\n${byId("sii-preview").textContent}\n写入期间请保持供电和网线连接。`)) return;
+    if (!(await confirmAction(`确认刷写从站 EEPROM？\n${byId("sii-preview").textContent}\n写入期间请保持供电和网线连接。`))) return;
     run("刷写 EEPROM", async () => {
       siiTransfer = {id:++siiTransferId,words:siiPreview.changed_words};
       byId("sii-progress").hidden = false;
@@ -891,6 +974,7 @@
       }
     });
   });
+  if (pdoScroll) pdoScroll.addEventListener("scroll", () => updateVisiblePdoRows(true), {passive:true});
   document.querySelector(".raw-data").addEventListener("toggle", scheduleRender);
   window.addEventListener("resize", scheduleRender);
 

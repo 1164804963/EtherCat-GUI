@@ -22,34 +22,85 @@ $processCpu = $null
 $alCodes = [Collections.Generic.SortedSet[string]]::new()
 $firstAlError = $null
 
-Import-Csv -LiteralPath $Path | ForEach-Object {
-    $count++
-    if ($_.interval_us) { $intervals.Add([double]::Parse($_.interval_us, $invariant)) }
-    $exchanges.Add([double]::Parse($_.exchange_us, $invariant))
-    if ($count -eq 1) {
-        if ($_.capture_wall_seconds) { $captureWall = [double]::Parse($_.capture_wall_seconds, $invariant) }
-        if ($_.process_cpu_percent) { $processCpu = [double]::Parse($_.process_cpu_percent, $invariant) }
+$resolved = (Resolve-Path -LiteralPath $Path).Path
+$reader = [System.IO.StreamReader]::new($resolved, [System.Text.Encoding]::UTF8, $true, 65536)
+try {
+    $headerLine = $reader.ReadLine()
+    if ([string]::IsNullOrWhiteSpace($headerLine)) {
+        throw 'The PDO timing trace CSV is empty.'
     }
-    $lead = $_.PSObject.Properties['scheduler_spin_lead_us']
-    if ($lead -and ![string]::IsNullOrWhiteSpace($lead.Value)) {
-        [void]$schedulerLeads.Add([int]$lead.Value)
+    $headers = $headerLine.Split(',')
+    $col = @{}
+    for ($i = 0; $i -lt $headers.Length; $i++) {
+        $col[$headers[$i].Trim().Trim('"')] = $i
     }
+
+    $iElapsed   = $col['elapsed_us']
+    $iInterval  = $col['interval_us']
+    $iExchange  = $col['exchange_us']
+    $iWkc       = $col['wkc']
+    $iExpected  = $col['expected_wkc']
+    $iSkipped   = $col['skipped_slots']
+    $iLead      = if ($col.ContainsKey('scheduler_spin_lead_us')) { $col['scheduler_spin_lead_us'] } else { -1 }
+    $iWall      = if ($col.ContainsKey('capture_wall_seconds')) { $col['capture_wall_seconds'] } else { -1 }
+    $iCpu       = if ($col.ContainsKey('process_cpu_percent')) { $col['process_cpu_percent'] } else { -1 }
+    $iAlCode    = if ($col.ContainsKey('al_status_code')) { $col['al_status_code'] } else { -1 }
+
+    $phaseIndices = @()
     foreach ($key in $phases.Keys) {
-        $field = $_.PSObject.Properties[$key]
-        if (!$field -or [string]::IsNullOrWhiteSpace($field.Value)) { continue }
-        $value = [double]::Parse($field.Value, $invariant)
-        if ($key -ne 'al_before_exchange_us' -or $value -gt 0) { $phases[$key].Add($value) }
+        if ($col.ContainsKey($key)) {
+            $phaseIndices += ,@($key, $col[$key], $phases[$key], ($key -eq 'al_before_exchange_us'))
+        }
     }
-    if ([int]$_.wkc -ne [int]$_.expected_wkc) { $bad++ }
-    $total = [long]$_.skipped_slots
-    if ($null -ne $previous -and $total -ge $previous) { $skipped += $total - $previous }
-    $previous = $total
-    $elapsed = [double]::Parse($_.elapsed_us, $invariant)
-    $code = $_.PSObject.Properties['al_status_code']
-    if ($code -and $code.Value -match '^0x[0-9a-f]{4}$' -and $code.Value -ne '0x0000') {
-        [void]$alCodes.Add($code.Value.ToUpperInvariant().Replace('0X','0x'))
-        if ($null -eq $firstAlError) { $firstAlError = [Math]::Round($elapsed / 1000000, 6) }
+
+    while ($null -ne ($line = $reader.ReadLine())) {
+        if ($line.Length -eq 0) { continue }
+        $fields = $line.Split(',')
+        $len = $fields.Length
+        $count++
+
+        if ($iInterval -lt $len -and $fields[$iInterval].Length -gt 0) {
+            $intervals.Add([double]::Parse($fields[$iInterval], $invariant))
+        }
+        $exchanges.Add([double]::Parse($fields[$iExchange], $invariant))
+
+        if ($count -eq 1) {
+            if ($iWall -ge 0 -and $iWall -lt $len -and $fields[$iWall].Length -gt 0) {
+                $captureWall = [double]::Parse($fields[$iWall], $invariant)
+            }
+            if ($iCpu -ge 0 -and $iCpu -lt $len -and $fields[$iCpu].Length -gt 0) {
+                $processCpu = [double]::Parse($fields[$iCpu], $invariant)
+            }
+        }
+
+        if ($iLead -ge 0 -and $iLead -lt $len -and $fields[$iLead].Length -gt 0) {
+            [void]$schedulerLeads.Add([int]$fields[$iLead])
+        }
+
+        foreach ($entry in $phaseIndices) {
+            $idx = $entry[1]
+            if ($idx -lt $len -and $fields[$idx].Length -gt 0) {
+                $value = [double]::Parse($fields[$idx], $invariant)
+                if (-not $entry[3] -or $value -gt 0) { $entry[2].Add($value) }
+            }
+        }
+
+        if ([int]$fields[$iWkc] -ne [int]$fields[$iExpected]) { $bad++ }
+        $total = [long]$fields[$iSkipped]
+        if ($null -ne $previous -and $total -ge $previous) { $skipped += $total - $previous }
+        $previous = $total
+        $elapsed = [double]::Parse($fields[$iElapsed], $invariant)
+
+        if ($iAlCode -ge 0 -and $iAlCode -lt $len -and $fields[$iAlCode].Length -eq 6) {
+            $code = $fields[$iAlCode]
+            if ($code -match '^0x[0-9a-fA-F]{4}$' -and $code -ne '0x0000') {
+                [void]$alCodes.Add($code.ToUpperInvariant().Replace('0X', '0x'))
+                if ($null -eq $firstAlError) { $firstAlError = [Math]::Round($elapsed / 1000000, 6) }
+            }
+        }
     }
+} finally {
+    $reader.Dispose()
 }
 
 if ($count -lt 2 -or $intervals.Count -eq 0) { throw 'The PDO timing trace needs at least two samples with a measured interval.' }
@@ -57,7 +108,7 @@ $intervals.Sort()
 $exchanges.Sort()
 
 function Get-Percentile($Values, [double]$Fraction) {
-    $rank = [int][Math]::Ceiling($Values.Count * $Fraction) - 1
+    $rank = [Math]::Max(0, [int][Math]::Ceiling($Values.Count * $Fraction) - 1)
     [Math]::Round($Values[$rank], 3)
 }
 

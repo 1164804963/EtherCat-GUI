@@ -7,6 +7,10 @@ mod win {
     use super::*;
     use std::{ffi::c_void, ptr};
 
+    const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+    const TIMER_MODIFY_STATE_AND_SYNCHRONIZE: u32 = 0x0010_0002;
+    const WAIT_OBJECT_0: u32 = 0;
+
     #[repr(C)]
     #[derive(Default)]
     struct FileTime { low: u32, high: u32 }
@@ -15,7 +19,9 @@ mod win {
     extern "system" {
         fn CreateWaitableTimerExW(a: *mut c_void, name: *const u16, flags: u32, access: u32) -> *mut c_void;
         fn SetWaitableTimer(timer: *mut c_void, due: *const i64, period: i32, cb: *mut c_void, arg: *mut c_void, resume: i32) -> i32;
-        fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32;
+        fn CreateEventW(attrs: *mut c_void, manual_reset: i32, initial_state: i32, name: *const u16) -> *mut c_void;
+        fn SetEvent(handle: *mut c_void) -> i32;
+        fn WaitForMultipleObjects(count: u32, handles: *const *mut c_void, wait_all: i32, ms: u32) -> u32;
         fn CloseHandle(handle: *mut c_void) -> i32;
         fn GetCurrentProcess() -> *mut c_void;
         fn GetCurrentThread() -> *mut c_void;
@@ -24,26 +30,116 @@ mod win {
         fn GetActiveProcessorCount(group: u16) -> u32;
     }
 
+    #[link(name = "winmm")]
+    extern "system" {
+        fn timeBeginPeriod(period: u32) -> u32;
+        fn timeEndPeriod(period: u32) -> u32;
+    }
+
+    /// RAII guard for Windows 1 ms multimedia timer resolution (`timeBeginPeriod(1)`).
+    pub struct ResolutionGuard {
+        active: bool,
+    }
+
+    impl ResolutionGuard {
+        pub fn acquire() -> Self {
+            let active = unsafe { timeBeginPeriod(1) == 0 };
+            Self { active }
+        }
+    }
+
+    impl Drop for ResolutionGuard {
+        fn drop(&mut self) {
+            if self.active {
+                unsafe { timeEndPeriod(1) };
+            }
+        }
+    }
+
+    /// Auto-reset Win32 event shared between `Bus` senders and the worker thread so
+    /// high-resolution timer waits can be woken immediately when a command arrives.
+    pub struct WakeSignal(*mut c_void);
+
+    unsafe impl Send for WakeSignal {}
+    unsafe impl Sync for WakeSignal {}
+
+    impl WakeSignal {
+        pub fn new() -> Self {
+            Self(unsafe { CreateEventW(ptr::null_mut(), 0, 0, ptr::null()) })
+        }
+
+        pub fn notify(&self) {
+            if !self.0.is_null() {
+                unsafe { SetEvent(self.0) };
+            }
+        }
+
+        fn raw(&self) -> *mut c_void {
+            self.0
+        }
+    }
+
+    impl Drop for WakeSignal {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
     pub struct Timer(*mut c_void);
 
     impl Timer {
         pub fn new() -> Self {
-            Self(unsafe { CreateWaitableTimerExW(ptr::null_mut(), ptr::null(), 2, 0x0010_0002) })
+            Self(unsafe {
+                CreateWaitableTimerExW(
+                    ptr::null_mut(),
+                    ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_MODIFY_STATE_AND_SYNCHRONIZE,
+                )
+            })
         }
 
-        pub fn wait(&self, deadline: Instant, early: bool) -> Option<f64> {
+        pub fn is_valid(&self) -> bool {
+            !self.0.is_null()
+        }
+
+        /// Wait until `deadline` (or `deadline - LEAD_US` when `early` is true), waking
+        /// immediately if `wake` is signaled. Returns `Ok(timer_offset_us)` when waiting
+        /// for the deadline completed, or `Err(())` if woken early by a command.
+        pub fn wait_until(&self, deadline: Instant, early: bool, wake: &WakeSignal) -> Result<Option<f64>, ()> {
             let lead = Duration::from_micros(if early { LEAD_US } else { 0 });
             let due = deadline.saturating_duration_since(Instant::now()).saturating_sub(lead);
-            let wake = if !self.0.is_null() && !due.is_zero() {
+            let mut offset = None;
+
+            if !self.0.is_null() && !due.is_zero() {
                 let ticks = -((due.as_nanos() / 100).max(1) as i64);
                 if unsafe { SetWaitableTimer(self.0, &ticks, 0, ptr::null_mut(), ptr::null_mut(), 0) } != 0 {
-                    unsafe { WaitForSingleObject(self.0, 4) };
+                    let timeout_ms = (due.as_millis().min(u32::MAX as u128 - 10) as u32).saturating_add(4);
+                    let wait_result = if !wake.raw().is_null() {
+                        let handles = [wake.raw(), self.0];
+                        unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_ms) }
+                    } else {
+                        let handles = [self.0];
+                        unsafe { WaitForMultipleObjects(1, handles.as_ptr(), 0, timeout_ms) }
+                    };
+                    if !wake.raw().is_null() && wait_result == WAIT_OBJECT_0 {
+                        return Err(());
+                    }
                     let now = Instant::now();
-                    Some(if now >= deadline { us(now - deadline) } else { -us(deadline - now) })
-                } else { None }
-            } else { None };
-            while Instant::now() < deadline { std::hint::spin_loop(); }
-            wake
+                    offset = Some(if now >= deadline { us(now - deadline) } else { -us(deadline - now) });
+                }
+            } else if !due.is_zero() {
+                std::thread::sleep(due);
+            }
+
+            if early {
+                while Instant::now() < deadline {
+                    std::hint::spin_loop();
+                }
+            }
+            Ok(offset)
         }
     }
 
@@ -66,19 +162,35 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{cpu, set_bus_priority, Timer};
+pub use win::{cpu, set_bus_priority, ResolutionGuard, Timer, WakeSignal};
 
 #[cfg(not(windows))]
 pub fn set_bus_priority(_: bool) {}
+
+#[cfg(not(windows))]
+pub struct ResolutionGuard;
+#[cfg(not(windows))]
+impl ResolutionGuard {
+    pub fn acquire() -> Self { Self }
+}
+
+#[cfg(not(windows))]
+pub struct WakeSignal;
+#[cfg(not(windows))]
+impl WakeSignal {
+    pub fn new() -> Self { Self }
+    pub fn notify(&self) {}
+}
 
 #[cfg(not(windows))]
 pub struct Timer;
 #[cfg(not(windows))]
 impl Timer {
     pub fn new() -> Self { Self }
-    pub fn wait(&self, deadline: Instant, _: bool) -> Option<f64> {
+    pub fn is_valid(&self) -> bool { false }
+    pub fn wait_until(&self, deadline: Instant, _: bool, _: &WakeSignal) -> Result<Option<f64>, ()> {
         std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-        None
+        Ok(None)
     }
 }
 #[cfg(not(windows))]
@@ -112,6 +224,7 @@ pub struct Trace {
     pub rows: Vec<Point>,
     pub started: Instant,
     pub stopped: Option<Instant>,
+    limit: usize,
     start_cpu: Option<f64>,
     cpu_percent: Option<f64>,
     lead: u64,
@@ -120,12 +233,13 @@ pub struct Trace {
 
 impl Trace {
     pub fn new(long: bool, lead: u64) -> Self {
-        let rows = Vec::with_capacity(if long { 660_000 } else { 120_000 });
-        Self { rows, started: Instant::now(), stopped: None, start_cpu: cpu(), cpu_percent: None, lead, long }
+        let limit = if long { 660_000 } else { 120_000 };
+        let rows = Vec::with_capacity(limit);
+        Self { rows, started: Instant::now(), stopped: None, limit, start_cpu: cpu(), cpu_percent: None, lead, long }
     }
 
     pub fn check(&mut self, now: Instant) {
-        if self.stopped.is_none() && (self.rows.len() == self.rows.capacity() ||
+        if self.stopped.is_none() && (self.rows.len() >= self.limit ||
             (self.long && now.duration_since(self.started) >= Duration::from_secs(600))) {
             self.stop(now);
         }

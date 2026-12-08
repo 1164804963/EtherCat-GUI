@@ -106,7 +106,8 @@
         <div class="connection-controls control-row">
           <label class="toggle"><input type="checkbox" id="trace-long"> 长跑 10 分钟</label>
           <button type="button" id="trace-start">开始逐周期采样</button>
-          <button type="button" id="trace-save">保存 PDO 计时…</button><span id="trace-state"></span>
+          <button type="button" id="trace-save">保存 PDO 计时…</button>
+          <button type="button" id="trace-discard">丢弃记录</button><span id="trace-state"></span>
         </div>
         <ol class="event-log" id="live-events"></ol>
       </section>
@@ -155,7 +156,7 @@
           <article class="sensor"><div class="panel-header"><h3 id="hand-temperature-title">温度采样</h3></div><canvas id="hand-temperature" role="img" aria-label="在线温度热图"></canvas></article>
           <article class="sensor"><div class="panel-header"><h3 id="hand-touch-title">触觉采样</h3><select id="hand-group" aria-label="触觉分组" hidden></select></div><canvas id="hand-touch" role="img" aria-label="在线触觉热图"></canvas></article>
         </div>
-        <div class="panel-header control-row"><h3>设备信息与配置</h3><button type="button" id="hand-read">读取全部</button></div>
+        <div class="panel-header control-row"><h3>设备信息与配置</h3><div class="connection-controls"><button type="button" id="hand-read">读取全部</button><button type="button" id="hand-read-cancel" hidden>停止读取</button></div></div>
         <div id="hand-sdo-dictionary"></div>
       </section>
     </section>
@@ -184,5 +185,12 @@
       </section>
     </div>
   </template>
+  <dialog id="confirm-dialog" class="confirm-dialog" aria-labelledby="confirm-message">
+    <p id="confirm-message"></p>
+    <div class="confirm-actions">
+      <button type="button" id="confirm-cancel">取消</button>
+      <button type="button" id="confirm-ok">确认</button>
+    </div>
+  </dialog>
 </body>
 </html>

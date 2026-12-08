@@ -60,7 +60,10 @@ fn field<'a, 'i>(node: Node<'a, 'i>, name: &str) -> Result<Node<'a, 'i>> {
 
 fn number(text: &str) -> Result<u32> {
     let value = text.trim();
-    value.strip_prefix("#x").or_else(|| value.strip_prefix("0x"))
+    value.strip_prefix("#x")
+        .or_else(|| value.strip_prefix("#X"))
+        .or_else(|| value.strip_prefix("0x"))
+        .or_else(|| value.strip_prefix("0X"))
         .map_or_else(|| value.parse(), |hex| u32::from_str_radix(hex,16))
         .map_err(|_| format!("无效 ESI 数值 {value}。"))
 }
@@ -95,7 +98,7 @@ pub fn sii_preview(before: Vec<u8>, xml: Option<String>, image: Option<Vec<u8>>)
     let identity = validate(&before)?;
     if let Some(image) = image { return preview_image(&before,image,"SII 二进制镜像".into()); }
     let xml = xml.ok_or("请选择 ESI XML 或 SII 镜像。")?;
-    let doc = Document::parse(&xml).map_err(|error| format!("ESI XML 解析失败。{error}"))?;
+    let doc = Document::parse(xml.trim_start_matches('\u{feff}')).map_err(|error| format!("ESI XML 解析失败。{error}"))?;
     let root = doc.root_element();
     let vendor = number(field(field(root,"Vendor")?,"Id")?.text().unwrap_or_default())?;
     if vendor != identity.vendor { return Err("ESI 厂商 ID 与当前从站不匹配。".into()); }
@@ -115,6 +118,7 @@ pub fn sii_preview(before: Vec<u8>, xml: Option<String>, image: Option<Vec<u8>>)
     let mut updated = before.clone();
     updated[..CONFIG].copy_from_slice(&hex_field(eeprom,"ConfigData",CONFIG)?);
     updated[CONFIG] = config_crc(&updated[..CONFIG]);
+    updated[CONFIG + 1] = 0;
     if field(eeprom,"BootStrap").is_ok() {
         updated[BOOT_MAILBOX].copy_from_slice(&hex_field(eeprom,"BootStrap",8)?);
     }
@@ -155,7 +159,7 @@ mod tests {
         before[126] = 1;
         before[128..134].copy_from_slice(&[10,0,1,0,0,0]);
         before[134..136].fill(255);
-        let xml = "<EtherCATInfo><Vendor><Id>1</Id></Vendor><Descriptions><Devices><Device><Type ProductCode='#x02' RevisionNo='3'>Fixture</Type><Name>Fixture</Name><Eeprom><ByteSize>2048</ByteSize><ConfigData>800E00CC8813F000000000800000</ConfigData><BootStrap>0010800080108000</BootStrap></Eeprom></Device></Devices></Descriptions></EtherCATInfo>";
+        let xml = "\u{feff}<EtherCATInfo><Vendor><Id>1</Id></Vendor><Descriptions><Devices><Device><Type ProductCode='#X02' RevisionNo='0X03'>Fixture</Type><Name>Fixture</Name><Eeprom><ByteSize>2048</ByteSize><ConfigData>800E00CC8813F000000000800000</ConfigData><BootStrap>0010800080108000</BootStrap></Eeprom></Device></Devices></Descriptions></EtherCATInfo>";
         let preview = sii_preview(before.clone(),Some(xml.into()),None).unwrap();
         assert_eq!(preview.serial,42);
         assert_eq!(&preview.image[40..48], &[0,16,128,0,128,16,128,0]);

@@ -43,7 +43,7 @@ try {
     $metadata = & cargo metadata --locked --no-deps --format-version 1 --manifest-path $manifest
     if ($LASTEXITCODE -ne 0) { throw 'Could not locate the Cargo build output.' }
     $targetDirectory = ($metadata | ConvertFrom-Json).target_directory
-    $appConfig = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'src-tauri/tauri.conf.json') -Raw | ConvertFrom-Json
+    $appConfig = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'src-tauri/tauri.conf.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     $bundleDirectory = Join-Path $targetDirectory "$target/release/bundle/nsis"
     $bundle = Join-Path $bundleDirectory "$($appConfig.productName)_$($appConfig.version)_x64-setup.exe"
     $destination = Join-Path $releaseDirectory "EtherCAT-Bench-$($appConfig.version)-x64-Dependency-Setup.exe"

@@ -10,6 +10,7 @@ const DLL_LOAD_DIR: u32 = 0x0000_0100;
 
 type Version = unsafe extern "C" fn() -> i32;
 type AdapterFn = unsafe extern "C" fn(i32, *mut c_char, *mut c_char, i32) -> i32;
+type ListAdaptersFn = unsafe extern "C" fn(*mut c_char, i32) -> i32;
 type Open = unsafe extern "C" fn(*const c_char, *mut c_char, i32) -> i32;
 type Info = unsafe extern "C" fn(*mut u32, *mut u32, *mut u32, *mut i32) -> i32;
 type ReadStatus = unsafe extern "C" fn(*mut i32, *mut i32) -> i32;
@@ -78,6 +79,7 @@ fn npcap_directory() -> Result<PathBuf, String> {
 
 pub struct Soem {
     adapter: AdapterFn,
+    list_adapters: Option<ListAdaptersFn>,
     open: Open,
     info: Info,
     status: ReadStatus,
@@ -119,6 +121,7 @@ impl Soem {
             QueryPerformanceFrequency(&mut frequency);
             Ok(Self {
                 adapter: std::mem::transmute(bridge.symbol(c"tb_adapter")?),
+                list_adapters: bridge.symbol(c"tb_list_adapters").ok().map(|p| std::mem::transmute::<*mut c_void, ListAdaptersFn>(p)),
                 open: std::mem::transmute(bridge.symbol(c"tb_open")?),
                 info: std::mem::transmute(bridge.symbol(c"tb_info")?),
                 status: std::mem::transmute(bridge.symbol(c"tb_status")?),
@@ -157,6 +160,19 @@ fn read_al(read: ReadStatus) -> Result<Status,String> {
 impl Bridge for Soem {
     fn adapters(&mut self) -> Result<Vec<Adapter>, String> {
         let mut adapters = Vec::new();
+        if let Some(list_fn) = self.list_adapters {
+            let mut buffer = vec![0u8; 32768];
+            let count = unsafe { list_fn(buffer.as_mut_ptr().cast(), buffer.len() as i32) };
+            if count >= 0 {
+                for line in text(&buffer).lines() {
+                    let (id, description) = line.split_once('\t').unwrap_or((line, ""));
+                    if id.starts_with(r"\Device\NPF_{") {
+                        adapters.push(Adapter { id: id.to_string(), description: description.to_string() });
+                    }
+                }
+                return Ok(adapters);
+            }
+        }
         for index in 0..512 {
             let mut name = [0u8; 512];
             let mut description = [0u8; 512];

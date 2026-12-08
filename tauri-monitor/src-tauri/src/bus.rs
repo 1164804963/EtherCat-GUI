@@ -1,6 +1,6 @@
 use crate::{esi::{self, Device, Field, Identity}, foe, live::Session, timing};
 use serde::{Deserialize, Serialize};
-use std::{sync::{mpsc, Arc, Mutex}, thread, time::{Duration, Instant}};
+use std::{collections::VecDeque, sync::{mpsc, Arc, Mutex}, thread, time::{Duration, Instant}};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use tokio::sync::oneshot;
 
@@ -78,6 +78,7 @@ pub enum Action {
     Sdo { index: u16, sub: u8, value: Option<String>, #[serde(default)] raw: bool },
     Dc { mode: Option<usize>, hz: f64 },
     Trace { long: bool },
+    DiscardTrace,
     #[serde(skip_deserializing)] ForgetTrace,
 }
 
@@ -106,7 +107,7 @@ pub struct Snapshot {
 pub struct OutputLock { pub sequence: u64, pub cycle: u64, pub reason: String }
 
 #[derive(Default)]
-struct Published { snapshot: Snapshot, plot: Vec<(u64, f64)> }
+struct Published { snapshot: Snapshot, plot: VecDeque<(u64, f64)>, last_plot_cycle: u64 }
 
 #[derive(Serialize)]
 pub struct Telemetry { status: Snapshot, plot: Vec<(u64, f64)>, foe_progress: FoeProgress, sii_progress: FoeProgress }
@@ -155,6 +156,7 @@ impl Drop for FoeTransfer {
 
 pub struct Bus {
     queue: mpsc::SyncSender<Command>,
+    wake: Arc<timing::WakeSignal>,
     published: Arc<Mutex<Published>>,
     lifecycle: Arc<AtomicU8>,
     foe_progress: Arc<AtomicU64>,
@@ -167,7 +169,9 @@ impl Bus {
     }
 
     fn start_with(create: impl FnOnce() -> Session + Send + 'static) -> std::io::Result<Self> {
-        let (sender, receiver) = mpsc::sync_channel(1);
+        let (sender, receiver) = mpsc::sync_channel(8);
+        let wake = Arc::new(timing::WakeSignal::new());
+        let worker_wake = wake.clone();
         let published = Arc::new(Mutex::new(Published::default()));
         let view = published.clone();
         let foe_progress = Arc::new(AtomicU64::new(0));
@@ -177,6 +181,7 @@ impl Bus {
         thread::Builder::new().name("ethercat-soem".into()).spawn(move || {
             let mut session = create();
             let timer = timing::Timer::new();
+            let mut resolution: Option<timing::ResolutionGuard> = None;
             let mut refresh = Instant::now();
             let mut raised_priority = false;
             loop {
@@ -185,20 +190,49 @@ impl Bus {
                     timing::set_bus_priority(low_latency);
                     raised_priority = low_latency;
                 }
-                let mut wake = None;
+                let mut wake_offset = None;
                 let deadline = session.deadline.filter(|_| session.can_exchange());
-                let command = if let Some(deadline) = deadline.filter(|_| session.period.as_millis() == 1) {
-                    match receiver.try_recv() {
-                        Ok(command) => Some(command),
-                        Err(mpsc::TryRecvError::Empty) => { wake = timer.wait(deadline, session.early); None }
-                        Err(mpsc::TryRecvError::Disconnected) => break,
-                    }
-                } else {
-                    let wait = deadline.map_or(Duration::from_millis(20), |time| time.saturating_duration_since(Instant::now()).min(Duration::from_millis(20)));
-                    match receiver.recv_timeout(wait) {
-                        Ok(command) => Some(command),
-                        Err(mpsc::RecvTimeoutError::Timeout) => None,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                let command = match receiver.try_recv() {
+                    Ok(command) => Some(command),
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                    Err(mpsc::TryRecvError::Empty) => {
+                        if let Some(deadline) = deadline {
+                            if timer.is_valid() {
+                                let now = Instant::now();
+                                let cap = now + Duration::from_millis(20);
+                                let (slice_deadline, early_spin) = if deadline <= cap {
+                                    (deadline, session.early)
+                                } else {
+                                    (cap, false)
+                                };
+                                match timer.wait_until(slice_deadline, early_spin, &worker_wake) {
+                                    Ok(offset) => {
+                                        if slice_deadline == deadline {
+                                            wake_offset = offset;
+                                        }
+                                        None
+                                    }
+                                    Err(()) => match receiver.try_recv() {
+                                        Ok(command) => Some(command),
+                                        Err(mpsc::TryRecvError::Empty) => None,
+                                        Err(mpsc::TryRecvError::Disconnected) => break,
+                                    },
+                                }
+                            } else {
+                                let wait = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(20));
+                                match receiver.recv_timeout(wait) {
+                                    Ok(command) => Some(command),
+                                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                                }
+                            }
+                        } else {
+                            match receiver.recv_timeout(Duration::from_millis(20)) {
+                                Ok(command) => Some(command),
+                                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
                     }
                 };
                 let handled = command.is_some();
@@ -231,19 +265,42 @@ impl Bus {
                         let _ = sender.send(Ok(()));
                     }
                 }
+                if session.open && resolution.is_none() {
+                    resolution = Some(timing::ResolutionGuard::acquire());
+                } else if !session.open && resolution.is_some() {
+                    resolution = None;
+                }
                 let now = Instant::now();
-                session.step(now, wake);
+                session.step(now, wake_offset);
                 if handled || now >= refresh {
                     if let Ok(mut view) = view.try_lock() {
                         view.snapshot = session.snapshot();
-                        view.plot.clear();
-                        view.plot.extend(session.plot.iter().copied());
+                        if session.plot.is_empty() || view.snapshot.cycles < view.last_plot_cycle {
+                            view.plot.clear();
+                            view.last_plot_cycle = 0;
+                        }
+                        if let Some(&(latest, _)) = session.plot.back() {
+                            if latest > view.last_plot_cycle {
+                                let last_seen = view.last_plot_cycle;
+                                let mut fresh_count = 0usize;
+                                for &(cycle, _) in session.plot.iter().rev() {
+                                    if cycle <= last_seen { break; }
+                                    fresh_count += 1;
+                                }
+                                let start = session.plot.len().saturating_sub(fresh_count);
+                                for &point in session.plot.iter().skip(start) {
+                                    if view.plot.len() == 2000 { view.plot.pop_front(); }
+                                    view.plot.push_back(point);
+                                }
+                                view.last_plot_cycle = latest;
+                            }
+                        }
                         refresh = now + Duration::from_millis(50);
                     }
                 }
             }
         })?;
-        Ok(Self { queue: sender, published, lifecycle: Arc::new(AtomicU8::new(IDLE)), foe_progress, sii_progress })
+        Ok(Self { queue: sender, wake, published, lifecycle: Arc::new(AtomicU8::new(IDLE)), foe_progress, sii_progress })
     }
 
     pub fn begin_shutdown(&self) -> bool {
@@ -256,7 +313,27 @@ impl Bus {
             mpsc::TrySendError::Full(_) => "通信线程正忙，请等待当前操作完成。".to_string(),
             mpsc::TrySendError::Disconnected(_) => "通信线程已退出。".to_string(),
         })?;
+        self.wake.notify();
         receiver.await.map_err(|_| "通信线程已退出。".to_string())?
+    }
+
+    #[cfg(windows)]
+    async fn request_reliable<T>(&self, mut make: impl FnMut(oneshot::Sender<Result<T>>) -> Command) -> Result<T> {
+        loop {
+            let (sender, receiver) = oneshot::channel();
+            match self.queue.try_send(make(sender)) {
+                Ok(()) => {
+                    self.wake.notify();
+                    return receiver.await.map_err(|_| "通信线程已退出。".to_string())?;
+                }
+                Err(mpsc::TrySendError::Full(_)) => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    return Err("通信线程已退出。".to_string());
+                }
+            }
+        }
     }
 }
 
@@ -312,7 +389,7 @@ pub async fn shutdown(handle: &tauri::AppHandle) {
     let mut command = Command::Disconnect(sender);
     loop {
         match bus.queue.try_send(command) {
-            Ok(()) => { let _ = receiver.await; return; }
+            Ok(()) => { bus.wake.notify(); let _ = receiver.await; return; }
             Err(mpsc::TrySendError::Full(pending)) => { command = pending; tokio::time::sleep(Duration::from_millis(5)).await; }
             Err(mpsc::TrySendError::Disconnected(_)) => return,
         }
@@ -352,7 +429,7 @@ pub async fn save_trace(bus: tauri::State<'_, Bus>) -> Result<Option<String>> {
     let saved = tauri::async_runtime::spawn_blocking(move || {
         trace.save(&path).map(|_| path.display().to_string()).map_err(|error| error.to_string())
     }).await.map_err(|error| error.to_string())??;
-    let _ = control(bus, Action::ForgetTrace).await;
+    let _ = bus.request_reliable(|sender| Command::Control(Action::ForgetTrace, sender)).await;
     Ok(Some(saved))
 }
 

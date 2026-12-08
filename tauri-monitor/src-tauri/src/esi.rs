@@ -115,6 +115,17 @@ fn access_states(schedule: Option<&str>) -> i32 {
     mask
 }
 
+fn default_type_bits(kind: &str) -> u16 {
+    match kind {
+        "BOOL" | "BOOLEAN" => 1,
+        "SINT" | "USINT" | "BYTE" | "INTEGER8" | "UNSIGNED8" => 8,
+        "INT" | "UINT" | "WORD" | "INTEGER16" | "UNSIGNED16" => 16,
+        "DINT" | "UDINT" | "DWORD" | "REAL" | "INTEGER32" | "UNSIGNED32" => 32,
+        "LINT" | "ULINT" | "LWORD" | "LREAL" | "INTEGER64" | "UNSIGNED64" => 64,
+        _ => 0,
+    }
+}
+
 fn parse_entries(device: Node<'_, '_>) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
@@ -125,6 +136,7 @@ fn parse_entries(device: Node<'_, '_>) -> Result<Vec<Entry>> {
             .map(|record| (value(record, "Name"), record)).collect();
         for object in children(objects, "Object") {
             let index = number(value(object, "Index"))?;
+            let object_permission = child(object, "Flags").and_then(|flags| child(flags, "Access"));
             let mut items: Vec<_> = children(object, "SubItem").collect();
             if items.is_empty() {
                 if let Some(record) = types.get(value(object, "Type")) {
@@ -138,7 +150,9 @@ fn parse_entries(device: Node<'_, '_>) -> Result<Vec<Entry>> {
                     number(sub.text().unwrap_or_default())?
                 };
                 if !seen.insert((index, sub)) { continue }
-                let permission = child(item, "Flags").and_then(|flags| child(flags, "Access"));
+                let permission = child(item, "Flags")
+                    .and_then(|flags| child(flags, "Access"))
+                    .or(object_permission);
                 let access = permission.and_then(|p| p.text()).unwrap_or_default().trim().to_ascii_lowercase();
                 let read_states = if access == "rw" || access == "ro" {
                     access_states(permission.and_then(|p| p.attribute("ReadRestrictions")))
@@ -146,8 +160,19 @@ fn parse_entries(device: Node<'_, '_>) -> Result<Vec<Entry>> {
                 let write_states = if access == "rw" || access == "wo" {
                     access_states(permission.and_then(|p| p.attribute("WriteRestrictions")))
                 } else { 0 };
-                entries.push(Entry { index, sub, bits: optional(value(item, "BitSize"))?,
-                    name: value(item, "Name").into(), kind: value(item, "Type").to_ascii_uppercase(),
+                let raw_type = value(item, "Type");
+                let kind = raw_type.to_ascii_uppercase();
+                let mut bits: u16 = optional(value(item, "BitSize"))?;
+                if bits == 0 {
+                    if let Some(record) = types.get(raw_type) {
+                        bits = optional(value(*record, "BitSize"))?;
+                    }
+                }
+                if bits == 0 {
+                    bits = default_type_bits(&kind);
+                }
+                entries.push(Entry { index, sub, bits,
+                    name: value(item, "Name").into(), kind,
                     access, read_states, write_states });
             }
         }
@@ -190,12 +215,18 @@ pub fn parse(xml: &str) -> Result<Vec<Device>> {
 pub fn verified_fields(actual: &[Field], declared: &[Field]) -> Option<Vec<Field>> {
     let groups: HashSet<_> = actual.iter().map(|field| field.pdo).collect();
     if declared.iter().any(|field| field.required && !groups.contains(&field.pdo)) { return None; }
-    for pdo in groups {
-        if !actual.iter().filter(|f| f.pdo == pdo).map(Field::key)
-            .eq(declared.iter().filter(|f| f.pdo == pdo).map(Field::key)) { return None; }
+    let mut by_pdo: HashMap<u16, Vec<&Field>> = HashMap::new();
+    for pdo in &groups {
+        let expected: Vec<&Field> = declared.iter().filter(|f| f.pdo == *pdo).collect();
+        if !actual.iter().filter(|f| f.pdo == *pdo).map(Field::key)
+            .eq(expected.iter().map(|f| f.key())) { return None; }
+        by_pdo.insert(*pdo, expected);
     }
+    let mut cursors: HashMap<u16, usize> = HashMap::new();
     Some(actual.iter().map(|field| {
-        let source = declared.iter().find(|candidate| candidate.key() == field.key()).expect("verified field");
+        let cursor = cursors.entry(field.pdo).or_insert(0);
+        let source = by_pdo[&field.pdo][*cursor];
+        *cursor += 1;
         Field { name: source.name.clone(), kind: source.kind.clone(), ..field.clone() }
     }).collect())
 }
@@ -248,4 +279,73 @@ pub fn insert(image: &mut [u8], field: &Field, value: &[u8]) -> Result<()> {
         if value[i / 8] & (1 << (i % 8)) == 0 { *cell &= !mask; } else { *cell |= mask; }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verified_fields_matches_duplicate_keys_by_position() {
+        let declared = vec![
+            Field { pdo: 0x1600, index: 0, sub: 0, bits: 8, offset: 0, name: "Pad A".into(), kind: "USINT".into(), required: true },
+            Field { pdo: 0x1600, index: 0, sub: 0, bits: 8, offset: 8, name: "Pad B".into(), kind: "BYTE".into(), required: true },
+        ];
+        let actual = vec![
+            Field { pdo: 0x1600, index: 0, sub: 0, bits: 8, offset: 0, name: String::new(), kind: String::new(), required: false },
+            Field { pdo: 0x1600, index: 0, sub: 0, bits: 8, offset: 8, name: String::new(), kind: String::new(), required: false },
+        ];
+        let matched = verified_fields(&actual, &declared).unwrap();
+        assert_eq!(matched[0].name, "Pad A");
+        assert_eq!(matched[0].kind, "USINT");
+        assert_eq!(matched[1].name, "Pad B");
+        assert_eq!(matched[1].kind, "BYTE");
+    }
+
+    #[test]
+    fn parse_entries_inherits_parent_access_and_resolves_bitsize() {
+        let xml = r#"
+        <EtherCATInfo>
+          <Vendor><Id>0x00000002</Id></Vendor>
+          <Descriptions><Devices><Device>
+            <Type ProductCode="0x1234" RevisionNo="0x0001">Test</Type>
+            <Name>Test</Name>
+            <Profile><Dictionary>
+              <DataTypes>
+                <DataType>
+                  <Name>DT_REC</Name>
+                  <SubItem><SubIdx>1</SubIdx><Name>Val</Name><Type>UINT</Type></SubItem>
+                </DataType>
+                <DataType>
+                  <Name>CUSTOM24</Name>
+                  <BitSize>24</BitSize>
+                </DataType>
+              </DataTypes>
+              <Objects>
+                <Object>
+                  <Index>#x8000</Index>
+                  <Name>Cfg</Name>
+                  <Type>DT_REC</Type>
+                  <Flags><Access ReadRestrictions="PREOP_OP" WriteRestrictions="PREOP">rw</Access></Flags>
+                </Object>
+                <Object>
+                  <Index>#x8001</Index>
+                  <Name>Custom</Name>
+                  <Type>CUSTOM24</Type>
+                  <Flags><Access>ro</Access></Flags>
+                </Object>
+              </Objects>
+            </Dictionary></Profile>
+          </Device></Devices></Descriptions>
+        </EtherCATInfo>"#;
+        let device = parse(xml).unwrap().remove(0);
+        let sub1 = device.entries.iter().find(|e| e.index == 0x8000 && e.sub == 1).unwrap();
+        assert_eq!(sub1.access, "rw");
+        assert_eq!(sub1.read_states, 2 | 8);
+        assert_eq!(sub1.write_states, 2);
+        assert_eq!(sub1.bits, 16);
+        let custom = device.entries.iter().find(|e| e.index == 0x8001 && e.sub == 0).unwrap();
+        assert_eq!(custom.bits, 24);
+        assert_eq!(custom.read_states, 14);
+    }
 }

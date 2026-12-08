@@ -20,8 +20,8 @@ globalThis.PdoValues = (() => {
 
   function decode(value, kind, bits) {
     if (!value || bits < 1 || value.length !== Math.ceil(bits / 8)) return hex(value);
-    if (kind === "REAL" && bits === 32) return String(new DataView(value.buffer).getFloat32(0, true));
-    if (kind === "LREAL" && bits === 64) return String(new DataView(value.buffer).getFloat64(0, true));
+    if (kind === "REAL" && bits === 32) return String(new DataView(value.buffer, value.byteOffset, value.byteLength).getFloat32(0, true));
+    if (kind === "LREAL" && bits === 64) return String(new DataView(value.buffer, value.byteOffset, value.byteLength).getFloat64(0, true));
     if (bits > 64 || (!signed.test(kind) && !unsigned.test(kind))) return hex(value);
     let word = 0n;
     for (let i = value.length - 1; i >= 0; i--) word = (word << 8n) | BigInt(value[i]);

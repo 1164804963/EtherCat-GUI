@@ -505,6 +505,11 @@ impl Session {
                 self.trace = Some(timing::Trace::new(long, if self.early { timing::LEAD_US } else { 0 }));
                 self.trace_al = 0.;
             }
+            Action::DiscardTrace => {
+                self.trace = None;
+                self.saved_trace = None;
+                self.trace_al = 0.;
+            }
             Action::ForgetTrace => { self.saved_trace = None; }
         }
         Ok(Reply::Ok)
@@ -542,17 +547,22 @@ impl Session {
         if self.can_exchange() {
             let deadline = *self.deadline.get_or_insert(now);
             if now >= deadline {
-                self.exchange(Some(deadline), wait);
+                let recorded = self.exchange(Some(deadline), wait);
                 let (next, missed) = timing::advance(deadline, self.period, Instant::now());
                 self.deadline = Some(next);
                 self.skipped += missed;
+                if recorded {
+                    if let Some(last) = self.trace.as_mut().and_then(|trace| trace.rows.last_mut()) {
+                        last.skipped = self.skipped;
+                    }
+                }
             }
         } else { self.deadline = None; }
         self.poll_background_status(Instant::now());
     }
 
-    fn exchange(&mut self, deadline: Option<Instant>, wait: Option<f64>) {
-        let (Some(map), Some(bridge)) = (&mut self.mapping, &mut self.bridge) else { return; };
+    fn exchange(&mut self, deadline: Option<Instant>, wait: Option<f64>) -> bool {
+        let (Some(map), Some(bridge)) = (&mut self.mapping, &mut self.bridge) else { return false; };
         let start = Instant::now();
         let measure = self.trace.as_ref().is_some_and(|trace| trace.stopped.is_none());
         let (wkc, wire) = bridge.exchange(&map.output, &mut map.input, measure);
@@ -574,7 +584,7 @@ impl Session {
                 late: deadline.map(|time| timing::us(start.saturating_duration_since(time))),
                 al: self.trace_al, send: wire.send, receive: wire.receive,
                 code: self.last_al.filter(|_| self.misses == 0).map(|_| self.status.al),
-                al_age: self.last_al.filter(|_| self.misses == 0).map(|al| timing::us(start - al)) });
+                al_age: self.last_al.filter(|_| self.misses == 0).map(|al| timing::us(start.saturating_duration_since(al))) });
             self.trace_al = 0.;
             trace.check(end);
         }
@@ -594,6 +604,7 @@ impl Session {
                 });
             }
         }
+        measure
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -1007,5 +1018,25 @@ mod tests {
         assert_eq!(old,bus.mapping.as_ref().unwrap().output);
         assert_eq!(old[0..2], [1,0]);
         assert_eq!(old[34..36], [100,0]);
+    }
+
+    #[test]
+    fn trace_records_skipped_slots_on_same_cycle_and_supports_discard() {
+        let device = demo();
+        let (mut bus, _, _) = fixture(&device);
+        bus.action(Action::Import { devices: vec![device] }).unwrap();
+        bus.scan("bench", 1, false).unwrap();
+        bus.request_state(4).unwrap();
+        bus.action(Action::Trace { long: false }).unwrap();
+        let now = Instant::now();
+        bus.deadline = Some(now - Duration::from_millis(3));
+        bus.step(now, None);
+        let row = bus.trace.as_ref().unwrap().rows.last().unwrap();
+        assert!(row.skipped >= 3, "expected skipped slots on same cycle row, got {}", row.skipped);
+        assert!(bus.action(Action::Trace { long: false }).is_err());
+        bus.action(Action::DiscardTrace).unwrap();
+        assert!(!bus.snapshot().trace_present);
+        bus.action(Action::Trace { long: false }).unwrap();
+        assert!(bus.snapshot().trace_present);
     }
 }

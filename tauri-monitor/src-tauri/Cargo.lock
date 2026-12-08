@@ -786,7 +786,7 @@ dependencies = [
 
 [[package]]
 name = "ethercat-monitor"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "rfd",
  "roxmltree",

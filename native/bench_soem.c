@@ -31,6 +31,7 @@
 #define TB_FOE_REPLY_TIMEOUT_US 10000000
 #define TB_FOE_DEADLINE_MS 180000
 
+static SRWLOCK g_lock = SRWLOCK_INIT;
 static ecx_contextt g_ctx;
 static uint8_t g_iomap[TB_IO_MAP_SIZE];
 
@@ -44,7 +45,7 @@ static int g_expected;
 static int g_online_outbits = -1;
 static int g_online_inbits = -1;
 
-TB_EXPORT void tb_close(void);
+static void tb_close_locked(void);
 
 struct tb_open_deadline
 {
@@ -162,6 +163,63 @@ TB_EXPORT int tb_adapter(int index, char *name, char *desc, int cap)
     return 1;
 }
 
+static size_t tb_append_sanitized(char *dst, size_t pos, size_t cap, const char *src)
+{
+    if (src == NULL)
+        return pos;
+    while (*src != '\0' && pos + 1 < cap)
+    {
+        char ch = *src++;
+        if (ch == '\t' || ch == '\r' || ch == '\n')
+            ch = ' ';
+        dst[pos++] = ch;
+    }
+    return pos;
+}
+
+/* Optional ABI v3 export: enumerates all adapters in a single ec_find_adapters() call.
+   Writes "name\tdesc\n" lines into buf and returns adapter count, or -1 on invalid args. */
+TB_EXPORT int tb_list_adapters(char *buf, int cap)
+{
+    ec_adaptert *list;
+    ec_adaptert *cur;
+    size_t pos = 0;
+    size_t limit;
+    int count = 0;
+
+    if (buf == NULL || cap <= 0)
+        return -1;
+
+    buf[0] = '\0';
+    limit = (size_t)cap;
+    list = ec_find_adapters();
+    if (list == NULL)
+        return 0;
+
+    for (cur = list; cur != NULL; cur = cur->next)
+    {
+        size_t start = pos;
+        pos = tb_append_sanitized(buf, pos, limit, cur->name);
+        if (pos + 1 >= limit)
+        {
+            pos = start;
+            break;
+        }
+        buf[pos++] = '\t';
+        pos = tb_append_sanitized(buf, pos, limit, cur->desc);
+        if (pos + 1 >= limit)
+        {
+            pos = start;
+            break;
+        }
+        buf[pos++] = '\n';
+        ++count;
+    }
+    buf[pos] = '\0';
+    ec_free_adapters(list);
+    return count;
+}
+
 static int tb_open_guarded(const char *nic, char *detail, int detail_cap,
                            struct tb_open_deadline *guard)
 {
@@ -169,7 +227,7 @@ static int tb_open_guarded(const char *nic, char *detail, int detail_cap,
     char message[PCAP_ERRBUF_SIZE];
 
     if (g_open)
-        tb_close();
+        tb_close_locked();
 
     memset(&g_ctx, 0, sizeof(g_ctx));
 
@@ -289,7 +347,9 @@ TB_EXPORT int tb_open(const char *nic, char *detail, int detail_cap)
         return -6;
     }
 
+    AcquireSRWLockExclusive(&g_lock);
     result = tb_open_guarded(nic, detail, detail_cap, &guard);
+    ReleaseSRWLockExclusive(&g_lock);
     DeleteTimerQueueTimer(NULL, timer, INVALID_HANDLE_VALUE);
     CloseHandle(guard.owner);
     if (tb_deadline_expired(&guard) && result != 1)
@@ -300,7 +360,7 @@ TB_EXPORT int tb_open(const char *nic, char *detail, int detail_cap)
     return result;
 }
 
-TB_EXPORT void tb_close(void)
+static void tb_close_locked(void)
 {
     if (!g_open)
     {
@@ -321,8 +381,17 @@ TB_EXPORT void tb_close(void)
     tb_reset_state();
 }
 
+TB_EXPORT void tb_close(void)
+{
+    AcquireSRWLockExclusive(&g_lock);
+    tb_close_locked();
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
 TB_EXPORT int tb_info(uint32_t *vendor, uint32_t *product, uint32_t *rev, int *hasdc)
 {
+    int ok = 0;
+    AcquireSRWLockExclusive(&g_lock);
     if (!g_open || g_ctx.slavecount < 1)
     {
         if (vendor != NULL)
@@ -333,19 +402,21 @@ TB_EXPORT int tb_info(uint32_t *vendor, uint32_t *product, uint32_t *rev, int *h
             *rev = 0;
         if (hasdc != NULL)
             *hasdc = 0;
-        return 0;
     }
-
-    if (vendor != NULL)
-        *vendor = g_ctx.slavelist[1].eep_man;
-    if (product != NULL)
-        *product = g_ctx.slavelist[1].eep_id;
-    if (rev != NULL)
-        *rev = g_ctx.slavelist[1].eep_rev;
-    if (hasdc != NULL)
-        *hasdc = g_ctx.slavelist[1].hasdc ? 1 : 0;
-
-    return 1;
+    else
+    {
+        if (vendor != NULL)
+            *vendor = g_ctx.slavelist[1].eep_man;
+        if (product != NULL)
+            *product = g_ctx.slavelist[1].eep_id;
+        if (rev != NULL)
+            *rev = g_ctx.slavelist[1].eep_rev;
+        if (hasdc != NULL)
+            *hasdc = g_ctx.slavelist[1].hasdc ? 1 : 0;
+        ok = 1;
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+    return ok;
 }
 
 static int tb_status_impl(int *state, int *al, int timeout_us)
@@ -385,30 +456,40 @@ static int tb_status_impl(int *state, int *al, int timeout_us)
 
 TB_EXPORT int tb_status(int *state, int *al)
 {
-    return tb_status_impl(state, al, EC_TIMEOUTRET);
+    int ok;
+    AcquireSRWLockExclusive(&g_lock);
+    ok = tb_status_impl(state, al, EC_TIMEOUTRET);
+    ReleaseSRWLockExclusive(&g_lock);
+    return ok;
 }
 
 TB_EXPORT int tb_status_quick(int *state, int *al)
 {
-    return tb_status_impl(state, al, 350);
+    int ok;
+    AcquireSRWLockExclusive(&g_lock);
+    ok = tb_status_impl(state, al, 350);
+    ReleaseSRWLockExclusive(&g_lock);
+    return ok;
 }
 
 TB_EXPORT int tb_set_state(int state)
 {
-    if (!g_open || g_ctx.slavecount < 1)
-        return 0;
-
-    if (state != 1 && state != 2 && state != 4 && state != 8)
-        return 0;
-
-    if (state == EC_STATE_INIT && g_ctx.slavelist[1].DCactive)
+    int ok = 0;
+    AcquireSRWLockExclusive(&g_lock);
+    if (g_open && g_ctx.slavecount >= 1 &&
+        (state == 1 || state == 2 || state == 4 || state == 8))
     {
-        ecx_dcsync0(&g_ctx, 1, 0, 0, 0);
-        g_dc_on = 0;
-        g_dc_configured = 0;
+        if (state == EC_STATE_INIT && g_ctx.slavelist[1].DCactive)
+        {
+            ecx_dcsync0(&g_ctx, 1, 0, 0, 0);
+            g_dc_on = 0;
+            g_dc_configured = 0;
+        }
+        g_ctx.slavelist[1].state = (uint16_t)(state | EC_STATE_ACK);
+        ok = ecx_writestate(&g_ctx, 1) > 0 ? 1 : 0;
     }
-    g_ctx.slavelist[1].state = (uint16_t)(state | EC_STATE_ACK);
-    return ecx_writestate(&g_ctx, 1) > 0 ? 1 : 0;
+    ReleaseSRWLockExclusive(&g_lock);
+    return ok;
 }
 
 /* Used by the SOEM configuration unit when SM2/SM3 were read and validated
@@ -431,8 +512,8 @@ int tb_apply_online_pdo_sizes(ecx_contextt *context, uint16 slave,
     return 1;
 }
 
-TB_EXPORT int tb_map(int online_outbits, int online_inbits,
-                     int *outbits, int *inbits, int *expected)
+static int tb_map_locked(int online_outbits, int online_inbits,
+                         int *outbits, int *inbits, int *expected)
 {
     int st;
     int al;
@@ -446,7 +527,7 @@ TB_EXPORT int tb_map(int online_outbits, int online_inbits,
     if (!g_open || g_ctx.slavecount < 1)
         return 0;
 
-    if (!tb_status(&st, &al))
+    if (!tb_status_impl(&st, &al, EC_TIMEOUTRET))
         return 0;
 
     if ((st & 0x0f) != EC_STATE_PRE_OP)
@@ -507,6 +588,16 @@ TB_EXPORT int tb_map(int online_outbits, int online_inbits,
     return 1;
 }
 
+TB_EXPORT int tb_map(int online_outbits, int online_inbits,
+                     int *outbits, int *inbits, int *expected)
+{
+    int ok;
+    AcquireSRWLockExclusive(&g_lock);
+    ok = tb_map_locked(online_outbits, online_inbits, outbits, inbits, expected);
+    ReleaseSRWLockExclusive(&g_lock);
+    return ok;
+}
+
 static int tb_cycle_impl(const uint8_t *output, int olen, uint8_t *input, int ilen,
                          int64_t *send_ticks, int64_t *receive_ticks)
 {
@@ -553,20 +644,28 @@ static int tb_cycle_impl(const uint8_t *output, int olen, uint8_t *input, int il
 
 TB_EXPORT int tb_cycle(const uint8_t *output, int olen, uint8_t *input, int ilen)
 {
-    return tb_cycle_impl(output, olen, input, ilen, NULL, NULL);
+    int wkc;
+    AcquireSRWLockExclusive(&g_lock);
+    wkc = tb_cycle_impl(output, olen, input, ilen, NULL, NULL);
+    ReleaseSRWLockExclusive(&g_lock);
+    return wkc;
 }
 
 /* Optional ABI v3 export. An unavailable or unattempted stage returns -1 ticks. */
 TB_EXPORT int tb_cycle_timed(const uint8_t *output, int olen, uint8_t *input, int ilen,
                             int64_t *send_ticks, int64_t *receive_ticks)
 {
+    int wkc;
     if (send_ticks) *send_ticks = -1;
     if (receive_ticks) *receive_ticks = -1;
-    return tb_cycle_impl(output, olen, input, ilen, send_ticks, receive_ticks);
+    AcquireSRWLockExclusive(&g_lock);
+    wkc = tb_cycle_impl(output, olen, input, ilen, send_ticks, receive_ticks);
+    ReleaseSRWLockExclusive(&g_lock);
+    return wkc;
 }
 
-TB_EXPORT int tb_sdo(int write, uint16_t index, uint8_t sub,
-                     uint8_t *data, int *size, uint32_t *abort)
+static int tb_sdo_locked(int write, uint16_t index, uint8_t sub,
+                         uint8_t *data, int *size, uint32_t *abort)
 {
     int sz;
     int ret;
@@ -607,6 +706,16 @@ TB_EXPORT int tb_sdo(int write, uint16_t index, uint8_t sub,
     return ret > 0 ? 1 : 0;
 }
 
+TB_EXPORT int tb_sdo(int write, uint16_t index, uint8_t sub,
+                     uint8_t *data, int *size, uint32_t *abort)
+{
+    int ok;
+    AcquireSRWLockExclusive(&g_lock);
+    ok = tb_sdo_locked(write, index, sub, data, size, abort);
+    ReleaseSRWLockExclusive(&g_lock);
+    return ok;
+}
+
 /* Accessed only by the thread that owns g_ctx. SOEM reports accepted ACKs here. */
 typedef void (*tb_foe_progress_fn)(uint32_t acknowledged, void *context);
 static int tb_foe_last_ack;
@@ -626,7 +735,7 @@ static int tb_foe_ack(uint16 slave, int packet, int remaining)
     return 0;
 }
 
-TB_EXPORT int tb_foe_write_progress(const uint8_t *data, int size, tb_foe_progress_fn progress, void *context)
+static int tb_foe_write_progress_locked(const uint8_t *data, int size, tb_foe_progress_fn progress, void *context)
 {
     ec_slavet *slave;
     struct tb_open_deadline guard = { NULL, 0 };
@@ -679,6 +788,15 @@ TB_EXPORT int tb_foe_write_progress(const uint8_t *data, int size, tb_foe_progre
     return result > 0 ? -104 : result;
 }
 
+TB_EXPORT int tb_foe_write_progress(const uint8_t *data, int size, tb_foe_progress_fn progress, void *context)
+{
+    int res;
+    AcquireSRWLockExclusive(&g_lock);
+    res = tb_foe_write_progress_locked(data, size, progress, context);
+    ReleaseSRWLockExclusive(&g_lock);
+    return res;
+}
+
 TB_EXPORT int tb_foe_write(const uint8_t *data, int size)
 {
     return tb_foe_write_progress(data, size, NULL, NULL);
@@ -717,10 +835,10 @@ static int tb_eeprom_command(uint16 station, uint16 address, uint16 command, uin
 static int tb_sii_init(void)
 {
     int state, al;
-    return g_open && g_ctx.slavecount == 1 && tb_status(&state,&al) && state == EC_STATE_INIT && al == 0;
+    return g_open && g_ctx.slavecount == 1 && tb_status_impl(&state, &al, EC_TIMEOUTRET) && state == EC_STATE_INIT && al == 0;
 }
 
-TB_EXPORT int tb_sii_read(uint8_t *data, int size)
+static int tb_sii_read_locked(uint8_t *data, int size)
 {
     int index, ok = 1, restore;
     uint16 station;
@@ -734,8 +852,17 @@ TB_EXPORT int tb_sii_read(uint8_t *data, int size)
     return ok;
 }
 
-TB_EXPORT int tb_sii_write(const uint8_t *before, const uint8_t *after, int size,
-                           tb_foe_progress_fn progress, void *context)
+TB_EXPORT int tb_sii_read(uint8_t *data, int size)
+{
+    int ok;
+    AcquireSRWLockExclusive(&g_lock);
+    ok = tb_sii_read_locked(data, size);
+    ReleaseSRWLockExclusive(&g_lock);
+    return ok;
+}
+
+static int tb_sii_write_locked(const uint8_t *before, const uint8_t *after, int size,
+                               tb_foe_progress_fn progress, void *context)
 {
     int step, ok = 1, restore;
     uint32_t completed = 0;
@@ -758,7 +885,17 @@ TB_EXPORT int tb_sii_write(const uint8_t *before, const uint8_t *after, int size
     return ok;
 }
 
-TB_EXPORT int tb_dc(uint32_t assign, uint32_t cycle_ns, int32_t shift_ns)
+TB_EXPORT int tb_sii_write(const uint8_t *before, const uint8_t *after, int size,
+                           tb_foe_progress_fn progress, void *context)
+{
+    int ok;
+    AcquireSRWLockExclusive(&g_lock);
+    ok = tb_sii_write_locked(before, after, size, progress, context);
+    ReleaseSRWLockExclusive(&g_lock);
+    return ok;
+}
+
+static int tb_dc_locked(uint32_t assign, uint32_t cycle_ns, int32_t shift_ns)
 {
     uint8_t act_byte;
     uint8_t cycle_bytes[4];
@@ -774,7 +911,7 @@ TB_EXPORT int tb_dc(uint32_t assign, uint32_t cycle_ns, int32_t shift_ns)
     if (assign != 0u && assign != 0x300u)
         return 0;
 
-    if (!tb_status(&st, &al))
+    if (!tb_status_impl(&st, &al, EC_TIMEOUTRET))
         return 0;
 
     if ((st & 0x0f) != EC_STATE_PRE_OP)
@@ -841,4 +978,13 @@ TB_EXPORT int tb_dc(uint32_t assign, uint32_t cycle_ns, int32_t shift_ns)
     }
 
     return 1;
+}
+
+TB_EXPORT int tb_dc(uint32_t assign, uint32_t cycle_ns, int32_t shift_ns)
+{
+    int ok;
+    AcquireSRWLockExclusive(&g_lock);
+    ok = tb_dc_locked(assign, cycle_ns, shift_ns);
+    ReleaseSRWLockExclusive(&g_lock);
+    return ok;
 }
